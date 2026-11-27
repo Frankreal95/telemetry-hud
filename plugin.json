@@ -1,0 +1,14 @@
+{
+  "name": "telemetry-hud",
+  "displayName": "Telemetry HUD",
+  "version": "0.2.0",
+  "description": "Local read-only Prompt Cache hit-rate, token cost, and agent tool diagnostics HUD for Google Antigravity.",
+  "homepage": "https://github.com/Frankreal95/telemetry-hud",
+  "repository": "https://github.com/Frankreal95/telemetry-hud",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Telemetry HUD dashboard",
+    "Diagnose my cache hit rate and token cost over the last 7 days",
+    "Show which turn caused a cache drop in the latest session"
+  ]
+}

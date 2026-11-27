@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.data/
+pricing.json
+ui/node_modules/
+.DS_Store
+.backups/
+*.tar.gz
+.venv/
