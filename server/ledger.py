@@ -85,11 +85,14 @@ def decode(engine, path, lines, offset, last_model, state):
                     info = obj["rate_limit_info"]
                     windows = info.get("unifiedWindows") or {}
                     quota = {"sampled_ms": run_ms}
+                    fallback_period = info.get("rateLimitType", "five_hour")
                     for period in ("five_hour", "seven_day"):
-                        values = windows.get(period, info if period == "five_hour" else {})
-                        quota[period + "_percent"] = round(100 * float(values.get("utilization") or 0), 1)
+                        values = windows.get(period, info if period == fallback_period else {}) or {}
+                        used = values.get("utilization")
+                        quota[period + "_percent"] = None if used is None else round(100 * float(used), 1)
                         quota[period + "_resets_at"] = int(values.get("resetsAt") or 0)
-                    quota["five_hour_status"] = windows.get("five_hour", info).get("status", "unknown")
+                        if period == "five_hour":
+                            quota["five_hour_status"] = values.get("status", "unknown")
                 elif kind == "result":
                     for name, usage in (obj.get("modelUsage") or {}).items():
                         mod = norm(usage.get("canonicalModel") or name)
@@ -122,15 +125,14 @@ def decode(engine, path, lines, offset, last_model, state):
                              ms, *claude_tokens(msg["usage"])))
             elif kind == "event_msg" and payload.get("type") == "token_count":
                 limits = payload.get("rate_limits") or {}
-                if limits.get("primary") and (not quota or ms >= quota["sampled_ms"]):
-                    primary = limits["primary"]
-                    quota = dict(sampled_ms=ms, plan_type=limits.get("plan_type") or "pro",
-                                 used_percent=float(primary.get("used_percent") or 0),
-                                 resets_at=int(primary.get("resets_at") or 0),
-                                 window_minutes=int(primary.get("window_minutes") or 10080))
+                if (limits.get("primary") or limits.get("secondary")) and (not quota or ms >= quota["sampled_ms"]):
+                    def window(values):
+                        return {k: convert(values[k]) if values.get(k) is not None else None for k, convert in
+                                (("used_percent", float), ("window_minutes", int), ("resets_at", int))}
+                    quota = window(limits.get("primary") or {})
+                    quota.update(sampled_ms=ms, plan_type=limits.get("plan_type") or "pro")
                     if secondary := limits.get("secondary"):
-                        quota["secondary"] = {k: secondary.get(k) for k in
-                                              ("used_percent", "window_minutes", "resets_at")}
+                        quota["secondary"] = window(secondary)
                 info = payload.get("info") or {}
                 if not info.get("total_token_usage") or mode == "tur":
                     continue
@@ -215,6 +217,13 @@ class UsageLedger:
                 old = dict(db.execute("SELECT key,value FROM meta_state"))
                 self._meta(db, "data_version", int(old.get("seq", 0)) + 1)
             meta = dict(db.execute("SELECT key,value FROM meta_state"))
+            # Replay candidate source files once: older snapshots conflated absent fields with real zeros.
+            for engine, source in (("codex", "codex"), ("claude", "claude_advisor")):
+                key = engine + "_rate_limit_json"
+                if key in meta:
+                    sampled = json.loads(meta[key]).get("sampled_ms", 0)
+                    db.execute("UPDATE file_cursors SET inode=-1 WHERE engine=? AND mtime>=?", (source, sampled / 1000))
+                    db.execute("DELETE FROM meta_state WHERE key=?", (key,))
             self.state = {k: int(meta.get(k, 0)) for k in ("zst_done", "zst_failed", "zst_total")}
             self.state.update(seq=int(meta["data_version"]), activity=self._activity(time.time(), Counter(), Counter()))
 
@@ -393,7 +402,7 @@ class UsageLedger:
                     OR excluded.output+excluded.uncached_in>=usage_events.output+usage_events.uncached_in)""",
                            (not archive or sid not in live_codex,))
                 if quota:
-                    name = provider + "_rate_limit_json"
+                    name = provider + "_quota_v31"
                     previous = json.loads(meta.get(name, "{}"))
                     if quota["sampled_ms"] >= previous.get("sampled_ms", 0) and previous != quota:
                         meta[name] = json.dumps(quota)
@@ -507,9 +516,14 @@ class UsageLedger:
                     FROM usage_events WHERE ts_ms>=? AND ts_ms<? GROUP BY 1,2,3,4""", (low, high))
 
     def query_cockpit(self, window, pricing):
-        minute = int(time.time() // 60)
+        now = time.time()
+        minute = int(now // 60)
         rates = tuple((k, tuple(v.items())) for k, v in pricing.items())
-        return self._cockpit(window if window in WINDOWS else "24h", self.state.get("seq", 0), minute, rates)
+        snapshot = self._cockpit(window if window in WINDOWS else "24h", self.state.get("seq", 0), minute, rates)
+        cc = snapshot["claude_rate_limit"]
+        expired = {p + "_percent": None for p in ("five_hour", "seven_day")
+                   if cc[p + "_percent"] is not None and 0 < cc[p + "_resets_at"] <= now}
+        return dict(snapshot, claude_rate_limit={**cc, **expired}) if expired else snapshot
 
     @lru_cache(maxsize=12)
     def _cockpit(self, window, version, minute, rates):
@@ -522,6 +536,9 @@ class UsageLedger:
             rows = list(self._range(db, start, stop))
             chart_rows = list(self._range(db, now - 168 * HOUR, stop))
             rolling = [(sum(r[4:9]), r[-1]) for r in self._range(db, now - 5 * HOUR, stop) if r[1] == "claude"]
+            recent = dict.fromkeys(ENGINES, 0)
+            for row in self._range(db, stop - 60_000, stop):
+                recent[row[1]] += sum(row[4:9])
             comparisons = Counter()
             for h, engine, model, n in db.execute("""
                 SELECT ts_ms/3600000, engine, model, count(*) FROM samples
@@ -607,16 +624,13 @@ class UsageLedger:
         coverage.update(coverage_pct=100 * done / count if count and window == "30d" else 100,
                         archive_reader_missing=bool(count and not self.zstd),
                         backfilling=bool(self.zstd and done + coverage["zst_failed"] < count))
-        cx = dict(plan_type="pro", used_percent=0, window_minutes=10080, resets_at=0)
-        cc = dict(five_hour_percent=0, five_hour_resets_at=0, five_hour_status="unknown",
-                  seven_day_percent=0, seven_day_resets_at=0)
+        cx = dict(plan_type="pro", used_percent=None, window_minutes=None, resets_at=0)
+        cc = dict(five_hour_percent=None, five_hour_resets_at=0, five_hour_status="unknown",
+                  seven_day_percent=None, seven_day_resets_at=0)
         for engine, quota in (("claude", cc), ("codex", cx)):
-            quota.update(json.loads(meta.get(engine + "_rate_limit_json", "{}")))
+            quota.update(json.loads(meta.get(engine + "_quota_v31", "{}")))
             sample = quota.pop("sampled_ms", 0)
             quota["sampled_at"] = local(sample).strftime("%H:%M") if sample else "N/A"
-        for period in ("five_hour", "seven_day"):
-            if 0 < cc[period + "_resets_at"] < now / 1000:
-                cc[period + "_percent"] = 0
         token5 = sum(n for n, _ in rolling)
 
         def diagnostic(row, *ids):
@@ -628,7 +642,7 @@ class UsageLedger:
             "seq": int(meta["data_version"]), "as_of_ms": now, "bucket_minute": minute, "window": window,
             "generated_at": local(now).strftime("%Y-%m-%d %H:%M:%S"),
             "timezone": local(now).astimezone().strftime("%Z (UTC%z)"),
-            "summary": summary, "activity": self.state["activity"], "coverage": coverage,
+            "burn_tokens_per_min": recent, "summary": summary, "activity": self.state["activity"], "coverage": coverage,
             "codex_rate_limit": cx, "claude_rate_limit": cc,
             "claude_rolling_5h": dict(tokens=token5, events=sum(n for _, n in rolling),
                                       burn_tok_per_min=round(token5 / 300)),

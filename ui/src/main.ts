@@ -1,4 +1,5 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
+import { loadPet, makePet, savePet, validPet } from './pet';
 import { lang, setLanguage, t, type Key } from './i18n';
 
 const providers = { antigravity: 'Antigravity', codex: 'Codex', claude: 'Claude Code' };
@@ -19,17 +20,18 @@ type Drop = {
   input_cache_read_rate: number; prev_rate: number | null; reason: Key; sample_kind: Key
 };
 type Activity = { server_now_ms: number; engines: Record<Engine, { state: Oven; active_sessions: number }> };
-type Quota = { window_minutes: number; used_percent: number; resets_at: number };
+type Quota = { window_minutes: number | null; used_percent: number | null; resets_at: number | null };
 type Cockpit = {
   seq: number; window: string; bucket_minute: number; timezone: string; activity: Activity;
   coverage: { archive_reader_missing: boolean; backfilling: boolean; active_files_scanned: number; parse_errors: number; zst_total: number; zst_done: number };
   summary: { total_tokens: number; api_equiv_cost: number; by_engine: Record<Engine, Stats>; by_model: Model[] };
+  burn_tokens_per_min: Record<Engine, number>;
   hours_24: (Record<Engine, number> & { total: number; label: string })[];
   heatmap_7x24: { date: string; hours: number[] }[];
   top_peaks: { slot: string; total_tokens: number; input_cache_read_rate: number | null; top_model: string }[];
   codex_rate_limit: Quota & { sampled_at: string; secondary?: Quota };
   claude_rate_limit: {
-    five_hour_percent: number; seven_day_percent: number; five_hour_resets_at: number;
+    five_hour_percent: number | null; seven_day_percent: number | null; five_hour_resets_at: number;
     seven_day_resets_at: number; sampled_at: string
   };
   cache_diagnostics: {
@@ -51,7 +53,7 @@ type Overview = {
 type Dashboard = { cockpit: Cockpit; overview: Overview; selected_detail: Detail | null; pricing: Pricing };
 const engines = Object.keys(providers) as Engine[];
 const priceFields: Price[] = ['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'output'];
-const app = new App({ name: 'Telemetry HUD', version: '3.0.0' }, {});
+const app = new App({ name: 'Telemetry HUD', version: '3.1.0' }, {});
 const root = document.querySelector<HTMLElement>('#app')!;
 const status = document.querySelector<HTMLElement>('#status')!;
 document.documentElement.lang = lang;
@@ -131,208 +133,165 @@ function patch(id: string, html: string) {
   reconcile(document.getElementById(id)!, template.content);
   markup.set(id, html);
 }
-function reset(at: number) {
+function reset(at: number | null) {
   if (!at) return '';
   const seconds = at - Date.now() / 1000;
-  if (seconds <= 0) return t('resetting');
+  if (seconds <= 0) return t('expired');
   const minutes = Math.ceil(seconds / 60);
   const duration = minutes >= 1440 ? `${t('days', Math.floor(minutes / 1440))} ${t('hours', Math.floor(minutes / 60) % 24)}` :
     minutes >= 60 ? `${t('hours', Math.floor(minutes / 60))} ${t('minutes', minutes % 60)}` : t('minutes', minutes);
   return t('reset', duration);
 }
 function quota(id: Engine, c: Cockpit) {
-  if (id === 'antigravity') {
-    const share = c.summary.total_tokens ? c.summary.by_engine[id].total / c.summary.total_tokens : null;
-    return t('share', hit(share));
-  }
   const cx = c.codex_rate_limit, cc = c.claude_rate_limit;
-  if ((id === 'codex' ? cx : cc).sampled_at === 'N/A') return t('noQuota');
-  function quotaLine(q: Quota) {
-    const duration = q.window_minutes;
-    const period = duration % 1440 === 0 ? t('days', duration / 1440) :
-      duration % 60 === 0 ? t('hours', duration / 60) : t('minutes', duration);
-    return [t('quota', period, pct(q.used_percent)), reset(q.resets_at)].filter(Boolean).join(' · ');
+  function remaining(used: number | null, at: number | null, sample: string) {
+    return sample && sample !== 'N/A' && used != null && used >= 0 && used <= 100 &&
+      (!at || at > Date.now() / 1000) ? 100 - used : null;
   }
-  if (id === 'codex') return [cx, ...(cx.secondary ? [cx.secondary] : [])].map(quotaLine).join('<br>');
-  return [[t('fiveHour'), cc.five_hour_percent, cc.five_hour_resets_at],
-  [t('sevenDay'), cc.seven_day_percent, cc.seven_day_resets_at]].map(([p, n, at]) =>
-    [t('quota', p, pct(Number(n))), reset(Number(at))].filter(Boolean).join(' · ')).join('<br>');
+  let left: number | null = null, minutes = 0, sub = '', detail = '';
+  if (id === 'codex') {
+    const windows = [cx, ...(cx.secondary ? [cx.secondary] : [])];
+    const available = (q: Quota) => q.window_minutes != null && q.window_minutes > 0 &&
+      remaining(q.used_percent, q.resets_at, cx.sampled_at) != null;
+    const q = windows.find(w => w.window_minutes === 10080) ?? windows.find(available) ?? cx;
+    if (q.window_minutes && q.window_minutes > 0) {
+      left = remaining(q.used_percent, q.resets_at, cx.sampled_at);
+      minutes = q.window_minutes;
+    }
+    sub = reset(q.resets_at);
+  } else if (id === 'claude') {
+    left = remaining(cc.five_hour_percent, cc.five_hour_resets_at, cc.sampled_at);
+    minutes = 300;
+    const week = remaining(cc.seven_day_percent, cc.seven_day_resets_at, cc.sampled_at);
+    sub = t('quota', t('days', 7)) + ' · ' + pct(week).replace('.0%', '%');
+    detail = [sub, reset(cc.seven_day_resets_at)].filter(Boolean).join(' · ');
+  } else {
+    sub = t('share', pct(c.summary.total_tokens ? 100 * c.summary.by_engine[id].total / c.summary.total_tokens : null));
+  }
+  const circle = '<circle cx="18" cy="18" r="15" fill="none" stroke-width="4"';
+  const color = left != null && left <= 10 ? '#b44935' : left != null && left <= 25 ? '#b7791f' : 'var(--signal)';
+  const windowKey = minutes % 1440 === 0 ? 'days' : minutes % 60 === 0 ? 'hours' : 'minutes';
+  const [divisor, suffix] = ({ days: [1440, 'D'], hours: [60, 'H'], minutes: [1, 'M'] } as const)[windowKey];
+  const length = minutes / divisor, label = left == null ? '—' : length + suffix;
+  const tooltip = left == null ? t('noQuota') : t('remaining') + ' · ' + t(windowKey, length) + ' · ' + pct(left);
+  const ring = `<span class="quota" title="${tooltip}"><svg viewBox="0 0 36 36" width="34" height="34" role="img">
+    <title>${tooltip}</title>${circle} stroke="var(--line)" ${left == null ? 'stroke-dasharray="2 3"' : ''}/>
+    ${left == null ? '' : `${circle} stroke="${color}" pathLength="100" stroke-dasharray="${left} 100" transform="rotate(-90 18 18)"/>`}
+    <text x="18" y="18" dy=".35em" text-anchor="middle">${left == null ? '—' : Math.round(left) + '%'}</text></svg>
+    <small>${label}</small></span>`;
+  return { ring, sub, detail };
+}
+function battery(rate: number | null) {
+  const segments = Array.from({length: 10}, (_, i) => {
+    const x = 3 + i * 5.65, fill = Math.max(0, Math.min(1, (rate ?? 0) * 10 - i));
+    return `<rect x="${x}" width="4.6" height="10" fill="var(--line)"/>
+      <rect x="${x}" width="${4.6 * fill}" height="10" fill="var(--signal)"/>`;
+  });
+  return `<span class="battery"><svg width="64" height="16" viewBox="0 0 64 16" role="img">
+    <title>${t('hit')} · ${hit(rate)}</title><rect x=".5" y=".5" width="59" height="15" rx="3" fill="none" stroke="var(--muted)"/>
+    <rect x="61" y="5" width="3" height="6" rx="1" fill="var(--muted)"/><g transform="translate(0 3)">${segments.join('')}</g>
+    </svg><span class="pct">${hit(rate)}</span><small>${t('cacheHit')}</small></span>`;
 }
 function card(id: Engine, c: Cockpit) {
   const e = c.summary.by_engine[id], rate = e.input_cache_read_rate, activity = c.activity.engines[id];
+  const { ring, sub, detail } = quota(id, c);
   return `<button class="provider ${id}" data-key="${id}" data-action="filter" data-value="${id}"
     aria-pressed="${filter === id}" title="${t('filter', providers[id])}">
+    <span class="stage" data-scene="${id}" aria-hidden="true"></span>
     <span class="provider-heading"><b>${providers[id]}</b><small title="${t('activity', activity.active_sessions)}">${t(activity.state)}</small></span>
-    <span class="hero"><strong>${compact(e.total)}</strong><svg viewBox="0 0 88 88" role="img">
-      <title>${t('hit')} · ${hit(rate)}</title><circle cx="44" cy="44" r="35" class="track"/>
-      <circle cx="44" cy="44" r="35" class="arc" pathLength="100" stroke-dasharray="${100 * (rate ?? 0)} 100"/>
-      <text x="44" y="45" text-anchor="middle" dominant-baseline="middle">${hit(rate)}</text></svg></span>
-    <span class="sub"><span>${t('hit')}</span>${quota(id, c)}</span>
-    <span class="stage" data-scene="${id}" aria-hidden="true"></span></button>`;
+    <span class="hero"><strong>${compact(e.total)}</strong><span class="sub" title="${detail || sub}">${sub}</span></span>
+    <span class="gauges">${battery(rate)}${ring}</span></button>`;
 }
 
 const cast = { cooking: ['peace', 'chef', 'hot-feet', 'tumble'], simmering: ['notebook', 'stir'], idle: ['tea', 'nap'] } as const;
 type Pose = typeof cast[Oven][number];
-function luluDefs(id: string): string {
-  return `<defs>
-    <radialGradient id="${id}-gold" cx=".38" cy=".22" r=".83">
-      <stop stop-color="#fff098"/><stop offset=".48" stop-color="#ffd35f"/><stop offset="1" stop-color="#e99d36"/>
-    </radialGradient>
-    <radialGradient id="${id}-muzzle" cx=".43" cy=".26" r=".83">
-      <stop stop-color="#ffbb55"/><stop offset=".64" stop-color="#ff9f3e"/><stop offset="1" stop-color="#e58736"/>
-    </radialGradient>
-    <linearGradient id="${id}-shorts" x2=".25" y2="1">
-      <stop stop-color="#ec9760"/><stop offset=".45" stop-color="#d87c50"/><stop offset="1" stop-color="#ae563d"/>
-    </linearGradient>
-    <radialGradient id="${id}-fruit" cx=".35" cy=".2" r=".85">
-      <stop stop-color="#ffd35f"/><stop offset=".56" stop-color="#ff9e37"/><stop offset="1" stop-color="#e8752e"/>
-    </radialGradient>
-    <g id="${id}-orange">
-      <path d="M50 12q-2-6 3-9" fill="none" stroke="#566b3e" stroke-width="2.6" stroke-linecap="round"/>
-      <path fill="url(#${id}-fruit)" d="M38 16c0-6 6-10 12-9 7-2 13 3 13 9 0 6-5 9-12 9-8 0-14-3-13-9Z"/>
-      <path d="M42 13q2-3 5-3" fill="none" stroke="#ffe49b" stroke-width="1.8" stroke-linecap="round"/>
-    </g>
-    <g id="${id}-body">
-      <g fill="url(#${id}-gold)"><rect x="33" y="82" width="12" height="14" rx="5"/><rect x="57" y="82" width="12" height="14" rx="5"/>
-        <path d="M27 76q0-23 22-24 24-1 27 24l-4 10H31Z"/></g>
-      <path fill="url(#${id}-shorts)" d="M27 75q24 6 49-1l-2 14q-4 5-19 4l-1-5-6 1-1 4q-14 2-18-3Z"/>
-      <path fill="none" stroke="#f6ad72" stroke-width="2" d="M29 76q24 5 44-1"/>
-    </g>
-    <g id="${id}-head">
-      <g fill="url(#${id}-gold)">
-        <path d="M26 36q-9-8-7-16 1-5 14 7ZM69 28q11-12 14-9 2 11-7 17Z"/>
-        <path d="M15 51c1-18 14-31 35-31 20-1 32 8 37 28 4 17-10 26-35 27-24 1-39-8-37-24Z"/>
-      </g>
-      <path fill="url(#${id}-muzzle)" d="M15 55c1-12 18-19 37-18 20-1 35 7 35 19 0 14-15 21-36 21-21 0-38-8-36-22Z"/>
-    </g>
-    <g id="${id}-eye"><ellipse rx="5.1" ry="6.3" fill="#fffae9"/>
-      <ellipse cy="1.1" rx="3.9" ry="4.9" fill="#272334"/><circle cx="-1.2" cy="-.9" r="1.35" fill="white"/></g>
-    <path id="${id}-mitt" fill="url(#${id}-gold)" d="M19 60c-4-3-5-7-2-8 2-1 4 3 5 4-1-6-1-12 2-12 3 0 2 8 3 10 2-4 3-10 6-9 3 2 0 9-1 12 5-2 6 2 3 6-4 5-11 5-16-3Z"/>
-  </defs>`;
+interface Mascot {
+  defs(id: string): string;
+  draw(id: string, pose: Pose): string;
 }
-
-function drawLulu(id: string, pose: Pose): string {
-  const use = (part: string, transform = '') => `<use href="#${id}-${part}" transform="${transform}"/>`;
-  const gold = `url(#${id}-gold)`;
-  const sleepy = pose === 'nap';
-  const smiling = pose === 'peace' || pose === 'tumble' || pose === 'tea';
-  const eyes = sleepy || smiling
-    ? `<path d="${sleepy ? 'M33 36q4 5 9 0m16-1q5 5 10-1' : 'M32 37q4-8 10-2m16 0q5-7 10 1'}" fill="none" stroke="#49312b" stroke-width="3.1" stroke-linecap="round"/>`
-    : use('eye', 'translate(36 36)') + use('eye', 'translate(65 36)');
-  let mouth = '<path d="M46 61q6 5 12-1" fill="none" stroke="#7f452f" stroke-width="2.2" stroke-linecap="round"/>';
-  if (smiling) mouth = '<path fill="#422b2c" d="M40 56q10 4 22-1-1 13-12 12-8 0-10-11Z"/><path fill="#fff1d7" d="M45 57q7 2 13-1-1 5-7 5-5 0-6-4Z"/>';
-  if (pose === 'hot-feet') mouth = '<ellipse cx="52" cy="60" rx="5" ry="7" fill="#563332"/>';
-  if (pose === 'chef') mouth = '<path fill="#523327" d="m43 60 16-1-1 5-4-2-8 2Z"/><path fill="ivory" d="m44 60 4 1-2 3Z"/>';
-  const fruit = use('orange', pose === 'peace' ? 'translate(2 -12)' : 'translate(0 -3)');
-  const face = use('head') + eyes + mouth + (pose === 'peace' ? `<g data-gesture>${fruit}</g>` : fruit);
-  const body = use('body');
-  const paw = (x: number, y: number, angle: number) =>
-    `<ellipse transform="translate(${x} ${y}) rotate(${angle})" rx="6.3" ry="10.3" fill="${gold}"/>`;
-  const limbs = paw(32, 73, -35) + paw(69, 73, 35);
-  const spoon = '<path d="m21 68-9-25" stroke="#5e4a3d" stroke-width="4" stroke-linecap="round"/><ellipse cx="10" cy="37" rx="6.8" ry="12" transform="rotate(-26 10 37)" fill="#554a44"/><path d="M6 32q1 8 6 11" fill="none" stroke="#a2927e" stroke-width="2"/>';
-
-  switch (pose) {
-    case 'peace':
-      return body + face + use('mitt', 'translate(-12 1)') + use('mitt', 'translate(112 1) scale(-1 1)');
-    case 'chef':
-      return body + face + paw(72, 72, 22) + `<g data-gesture>${spoon}${paw(23, 65, -45)}</g>`;
-    case 'hot-feet':
-      return `<g transform="rotate(9 53 74)">${body}</g>${face}${paw(22, 63, -54)}${paw(82, 58, 45)}
-        <path d="m84 31 4-6m1 13 6-2" stroke="#db7437" stroke-width="2.8" stroke-linecap="round"/>`;
-    case 'tumble':
-      return `<g transform="rotate(48 51 52)">${body}${face}${limbs}</g>`;
-    case 'notebook':
-      return `<g transform="translate(2 4)"><g transform="translate(-7 5) rotate(76 52 65)">${body}</g>
-        <g transform="translate(13 1) scale(.85)">${face}</g>
-        <path d="M15 80q19-6 39 0 14-7 34-5l7 13q-22-1-39 4-22-4-45-1Z" fill="#a46a49"/>
-        <path d="M16 77q21-4 38 2 15-8 34-6l5 12q-21 0-38 5-21-5-42-2Z" fill="#fff5d8" stroke="#bd9568" stroke-width="1.6"/>
-        <path d="m54 80 1 9m8-9 15-3m-13 6 15-3" stroke="#cbb490" fill="none"/>
-        ${paw(74, 70, 48)}<g data-gesture><path d="m36 63 17 20" stroke="#526c75" stroke-width="3.8"/>${paw(38, 72, -64)}</g></g>`;
-    case 'stir':
-      return body + face + `<path d="M20 78h57q-1 16-26 16T20 78" fill="#597f79"/><ellipse cx="49" cy="78" rx="28" ry="5.6" fill="#a6b5a2"/>
-        <ellipse cx="49" cy="78" rx="23" ry="3.5" fill="#aa5938"/><g data-gesture><path d="m37 61 17 18" stroke="#724e37" stroke-width="4.5" stroke-linecap="round"/>${paw(34, 68, -47)}</g>${paw(73, 71, 29)}`;
-    case 'nap':
-      return `<path d="M4 70q6-8 18-5l17 9-5 9-26-2q-7-3-4-11" fill="#83a89a"/>
-        <g transform="translate(1 13) rotate(-72 50 55) scale(.92)">${body}${face}${limbs}</g>
-        <path data-gesture d="m65 36 7-2-4 8 7-2m2-18 10-2-6 11 10-2" stroke="var(--text-2)" stroke-width="2.6" stroke-linejoin="round" fill="none"/>`;
-    case 'tea':
-      return body + face + `<path d="M59 70q12-5 10 4-1 6-10 5" fill="none" stroke="#72a59b" stroke-width="3.7"/>
-        <path d="M38 68q11-3 23 0l-1 12q-10 8-20 0Z" fill="#81b5a6"/><ellipse cx="49.5" cy="68" rx="11" ry="2.6" fill="#885a3e"/>
-        ${paw(34, 73, -59)}${paw(66, 74, 48)}
-        <path data-gesture d="M53 64q-4-3 0-6t0-6" stroke="#fff0cf" stroke-width="2.2" stroke-linecap="round" fill="none"/>`;
-  }
+const lulu: Mascot = { defs: () => '', draw: (_, pose) => `<use href="#pose-${pose}"/>` };
+function sticker(url: string): Mascot {
+  if (!validPet(url)) throw Error('Invalid sticker');
+  return {
+    defs: id => `<clipPath id="${id}-cut"><rect x="1" y="1" width="94" height="94" rx="22"/></clipPath>
+      <image id="${id}-pet" href="${url}" width="96" height="96" clip-path="url(#${id}-cut)"/>`,
+    draw: id => `<use href="#${id}-pet"/>`
+  };
 }
+const savedPet = loadPet();
+let mascot = savedPet ? sticker(savedPet) : lulu, petRequest = 0;
 function buildScene(host: HTMLElement, id: Engine, state: Oven) {
   const poses = cast[state], hot = state === 'cooking';
-  host.innerHTML = `<canvas width="120" height="26"></canvas><svg viewBox="0 0 280 72" preserveAspectRatio="xMidYMax meet">
-    ${luluDefs(id)}${poses.map(pose => `<g data-pose="${pose}"><g transform="scale(${hot ? .47 : .60}) translate(-50 -96)">
-    ${drawLulu(id, pose)}</g></g>`).join('')}</svg>`;
-  const ctx = host.querySelector('canvas')!.getContext('2d')!;
-  const img = ctx.createImageData(120, 26), heat = new Uint8Array(120 * 26);
-  const actors = Array.from(host.querySelectorAll<SVGGElement>('g[data-pose]'), (node, i) => {
-    const bounds = node.getBBox();
-    // The rotated sleeping pose has six transparent units below its visible silhouette.
-    const foot = bounds.y + bounds.height - (poses[i] === 'nap' ? 6 : 0);
-    return {
-      node, foot, x: (i + .5) * 280 / poses.length, y: 70,
-      vx: i % 2 ? -34 : 34, vy: -44 - i * 7, gesture: node.querySelector('[data-gesture]'),
-    };
-  });
+  host.innerHTML = `<span class="hearth ${state}"><svg class="pedestal" viewBox="0 0 192 72" preserveAspectRatio="none"><defs class="art"></defs>
+    ${hot ? `<defs><radialGradient id="${id}-hearth"><stop stop-color="var(--heart)"/><stop offset="1" stop-color="var(--well)"/></radialGradient></defs>` : ''}
+    <ellipse cx="96" cy="51" rx="93" ry="19" fill="var(--edge)"/>
+    <ellipse cx="96" cy="46" rx="93" ry="20" fill="var(--deck)" stroke="var(--rim)"/>
+    <ellipse cx="96" cy="46" rx="80" ry="16" fill="none" stroke="var(--rim)" stroke-opacity=".8"/>
+    ${hot ? `<ellipse cx="96" cy="48" rx="32" ry="8" fill="url(#${id}-hearth)" stroke="var(--rim)"/>` : ''}</svg>
+    ${hot ? '<canvas width="32" height="26"></canvas>' : ''}
+    ${poses.map(pose => `<svg data-pose="${pose}" viewBox="-4 -7 108 108"><g class="bob"></g></svg>`).join('')}</span>`;
+  const ctx = host.querySelector('canvas')?.getContext('2d');
+  const img = ctx?.createImageData(32, 26), heat = new Uint8Array(img ? 32 * 26 : 0);
+  const actors = Array.from(host.querySelectorAll<SVGSVGElement>('[data-pose]'));
+  function dress(art: Mascot) {
+    host.querySelector('.art')!.innerHTML = art.defs(id);
+    actors.forEach((node, i) => { node.querySelector('.bob')!.innerHTML = art.draw(id, poses[i]); });
+  }
+  dress(mascot);
   function fire(draw = true) {
-    for (let x = 0; x < 120; x++) heat[3000 + x] = (hot ? 28 : 9) + Math.random() * (hot ? 8 : 7);
-    for (let y = 0; y < 25; y++) for (let x = 0; x < 120; x++) {
-      const wind = Math.floor(Math.random() * 3) - 1;
-      const source = heat[(y + 1) * 120 + (x + wind + 120) % 120];
-      heat[y * 120 + x] = Math.max(0, source - Math.floor(Math.random() * (hot ? 4 : 6)));
+    if (!ctx || !img) return;
+    for (let x = 0; x < 32; x++) {
+      const fuel = Math.sin(Math.PI * x / 31) * (.84 + .16 * Math.cos(x * .7));
+      heat[800 + x] = fuel * (32 + Math.random() * 14);
+    }
+    for (let i = 0; i < 800; i++) {
+      if (i % 32 === 0 || i % 32 === 31) continue; // Keep the outer columns transparent.
+      const source = i + 32 + Math.floor(Math.random() * 3) - 1;
+      heat[i] = Math.max(0, heat[source] - 1 - Math.floor(Math.random() * 2));
     }
     if (!draw) return;
     for (let i = 0; i < heat.length; i++) {
       const v = heat[i], off = i * 4;
-      img.data[off] = Math.min(255, 120 + v * 6);
-      img.data[off + 1] = 24 + v * 5;
+      img.data[off] = Math.min(255, 185 + v * 5);
+      img.data[off + 1] = 34 + v * 5;
       img.data[off + 2] = Math.max(0, (v - 20) * 8);
-      img.data[off + 3] = Math.min(230, v * 8);
+      img.data[off + 3] = Math.min(255, v * 24);
     }
     ctx.putImageData(img, 0, 0);
   }
-  function paint(dt: number, time: number) {
-    if (hot) {
-      for (const a of actors) {
-        a.x += a.vx * dt;
-        a.vy += 120 * dt;
-        a.y += a.vy * dt;
-        if (a.y >= 70) { a.y = 70; a.vy = -60; }
-        if (a.x <= 22 || a.x >= 258) { a.x = Math.min(258, Math.max(22, a.x)); a.vx *= -1; }
-      }
-      for (let i = 0; i < actors.length; i++) for (const b of actors.slice(i + 1)) {
-        const a = actors[i];
-        if (Math.abs(a.x - b.x) < 34 && Math.abs(a.y - b.y) < 32 && (a.x - b.x) * (a.vx - b.vx) < 0)
-          [a.vx, b.vx] = [b.vx, a.vx];
-      }
-    }
-    for (const a of actors) {
-      a.node.setAttribute('transform', `translate(${a.x} ${a.y - a.foot})`);
-      if (state === 'simmering') a.gesture?.setAttribute('transform', `rotate(${7 * Math.sin(time / 500 + a.x)} 38 72)`);
-    }
-    if (state !== 'idle') fire();
+  let phase = Math.PI / 9;
+  function paint(dt: number, speed: number) {
+    phase = (phase + dt * speed) % (2 * Math.PI);
+    actors.forEach((node, i) => {
+      const angle = hot ? phase + i * Math.PI / 2 : i ? .35 : Math.PI + .35;
+      const depth = Math.sin(angle), x = 39 * Math.cos(angle);
+      const scale = depth < 0 ? .85 + .10 * depth : .95 + .15 * depth;
+      node.style.transform = `translate(${x}cqw, ${15 * depth}px) scale(${scale})`;
+      node.style.zIndex = depth < 0 ? '1' : '3';
+    });
+    if (ctx) fire();
   }
-  if (state !== 'idle') for (let i = 0; i < 24; i++) fire(false);
+  if (ctx) for (let i = 0; i < 25; i++) fire(false);
   paint(0, 0);
-  return { state, host, paint, due: 0, visible: false };
+  return { state, paint, dress, host, mascot, speed: 0, due: 0, visible: false };
 }
 const scenes = new Map<Engine, ReturnType<typeof buildScene>>();
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 let timer = 0;
 function schedule() {
   clearTimeout(timer);
-  if (reduced.matches || document.hidden || tab !== 'usage') return;
+  const paused = reduced.matches || document.hidden || tab !== 'usage';
   const now = performance.now();
   let next = Infinity;
   for (const scene of scenes.values()) {
-    if (!scene.visible || scene.state === 'idle') continue;
-    const interval = 1000 / (scene.state === 'cooking' ? 24 : 8);
+    const running = scene.visible && !paused;
+    scene.host.style.setProperty('--motion', running ? 'running' : 'paused');
+    if (!running) { scene.due = 0; continue; }
+    if (scene.state !== 'cooking') continue;
+    const interval = 1000 / 24;
     if (now >= scene.due) {
-      scene.paint(interval / 1000, now);
+      const elapsed = scene.due ? now - scene.due + interval : 0;
+      scene.paint(elapsed / 1000, scene.speed);
       scene.due = now + interval;
     }
     next = Math.min(next, scene.due - now);
@@ -350,12 +309,19 @@ function syncScenes() {
   for (const id of engines) {
     const host = root.querySelector<HTMLElement>(`[data-scene="${id}"]`)!;
     const state = dash.cockpit.activity.engines[id].state;
-    const prev = scenes.get(id);
-    if (prev?.state === state) continue;
-    const scene = buildScene(host, id, state);
-    scene.visible = prev?.visible ?? false;
-    scenes.set(id, scene);
-    observer.observe(host);
+    let scene = scenes.get(id);
+    if (scene?.state !== state) {
+      const visible = scene?.visible ?? false;
+      scene = buildScene(host, id, state);
+      scene.visible = visible;
+      scenes.set(id, scene);
+      observer.observe(host);
+    }
+    if (scene.mascot !== mascot) {
+      scene.dress(mascot);
+      scene.mascot = mascot;
+    }
+    scene.speed = .9 + 2.5 * Math.min(1, Math.sqrt(dash.cockpit.burn_tokens_per_min[id] / 120_000));
   }
   schedule();
 }
@@ -498,6 +464,8 @@ function render() {
   patch('toolbar', `<div class="brand"><i></i>Telemetry HUD</div><nav class="tabs">${tabs}</nav>
     <div class="settings"><nav aria-label="${t('period')}">${ranges}</nav>
     ${button('theme', '', t(theme === 'mint' ? 'dark' : 'mint'), false, t('theme'))}
+    <label class="btn" data-key="pet">${t('pet')}<input type="file" accept="image/*" id="pet"></label>
+    ${mascot === lulu ? '' : button('resetPet', '', t('resetPet'))}
     ${button('lang', '', 'EN / 中文', false, t('language'))}</div>`);
   for (const id of ['usage', 'cache', 'pricing']) document.getElementById(id)!.hidden = id !== tab;
   if (tab === 'usage') {
@@ -525,6 +493,21 @@ async function refreshHistory() {
   dash.overview = ov;
   if (detailRequest === selection) dash.selected_detail = detail;
 }
+root.addEventListener('change', async event => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || input.id !== 'pet') return;
+  const file = input.files?.[0], request = ++petRequest;
+  input.value = '';
+  if (!file) return;
+  if (file.size > 15 * 1024 * 1024) notice = 'petSize';
+  else try {
+    const url = await makePet(file);
+    if (request !== petRequest) return;
+    mascot = sticker(url);
+    notice = savePet(url);
+  } catch { if (request === petRequest) notice = 'petInvalid'; }
+  render();
+});
 root.addEventListener('input', event => {
   const input = event.target;
   if (input instanceof HTMLInputElement && input.dataset.model)
@@ -536,6 +519,12 @@ root.addEventListener('click', async event => {
   const { action, value = '' } = control.dataset;
   notice = '';
   try {
+    if (action === 'resetPet') {
+      ++petRequest;
+      mascot = lulu;
+      notice = savePet(null);
+      document.getElementById('pet')?.focus();
+    }
     if (action === 'lang') setLanguage(lang === 'en' ? 'zh-CN' : 'en');
     if (action === 'theme') {
       theme = theme === 'mint' ? 'dark' : 'mint';

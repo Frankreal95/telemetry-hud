@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -150,6 +151,15 @@ class TestLedgerInvariants(unittest.TestCase):
             self.assertEqual(s["total_tokens"], 1050 + 460 + 560)
             self.assertEqual(cockpit["codex_rate_limit"]["used_percent"], 12.5)
 
+            with cx_log.open("a") as log:
+                log.write(json.dumps({"type": "event_msg", "timestamp": _iso(now), "payload": {
+                    "type": "token_count", "rate_limits": {"primary": {"resets_at": 1800000000}}
+                }}) + "\n")
+            ledger.sync_active()
+            quota = ledger.query_cockpit("24h", ledger.pricing)["codex_rate_limit"]
+            self.assertIsNone(quota["window_minutes"])
+            self.assertIsNone(quota["used_percent"])
+
             for engine, rate in {"antigravity": .9, "claude": 300 / 395, "codex": 400 / 500}.items():
                 self.assertAlmostEqual(s["by_engine"][engine]["input_cache_read_rate"], rate)
             self.assertAlmostEqual(s["input_cache_read_rate"], 1600 / 1895)
@@ -280,6 +290,22 @@ class TestLedgerInvariants(unittest.TestCase):
             self.assertEqual(c["claude_rate_limit"]["seven_day_percent"], 13.0)
             self.assertEqual(c["claude_rate_limit"]["five_hour_status"], "allowed_warning")
             self.assertEqual(c["coverage"]["parse_errors"], 0)
+
+            # Cross a reset inside the very same cached minute, without another log record.
+            start = int(now_local.timestamp()) // 60 * 60
+            def sample(windows):
+                with stream.open("a") as log:
+                    log.write(json.dumps({"type": "rate_limit_event",
+                                          "rate_limit_info": {"unifiedWindows": windows}}) + "\n")
+                ledger.sync_active()
+            sample({"five_hour": {"resetsAt": start + 20, "utilization": 0},
+                    "seven_day": {"resetsAt": start + 600}})
+            with patch("server.ledger.time.time", return_value=start + 10):
+                quota = ledger.query_cockpit("24h", ledger.pricing)["claude_rate_limit"]
+                self.assertEqual(quota["five_hour_percent"], 0)
+                self.assertIsNone(quota["seven_day_percent"])
+            with patch("server.ledger.time.time", return_value=start + 20):
+                self.assertIsNone(ledger.query_cockpit("24h", ledger.pricing)["claude_rate_limit"]["five_hour_percent"])
 
     def test_codex_mode_lock_and_live_activity_signal(self) -> None:
         now = datetime.now(timezone.utc)

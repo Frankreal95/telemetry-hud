@@ -9,9 +9,9 @@ const messages = {
   hit: ['Cache hit rate', '缓存命中率'], net: ['Net cache savings', '缓存净节省'],
   coverage: ['Comparable samples', '可比较样本'], priced: ['Priced coverage', '定价覆盖率'],
   cooking: ['Cooking', '忙碌'], simmering: ['Simmering', '低活跃'], idle: ['Idle', '空闲'],
-  activity: ['{0} active sessions', '{0} 个活跃会话'], share: ['{0} of tokens', '用量占比 {0}'],
-  reset: ['Resets in {0}', '{0} 后重置'], resetting: ['Resetting now', '即将重置'],
-  quota: ['{0} quota · {1}', '{0} 配额 · {1}'], noQuota: ['Quota unavailable', '暂无配额数据'],
+  activity: ['{0} active sessions', '{0} 个活跃会话'], share: ['{0} share', '占比 {0}'],
+  reset: ['Resets in {0}', '{0} 后重置'], expired: ['Window expired', '窗口已到期'],
+  remaining: ['Remaining quota', '剩余配额'], quota: ['{0} left', '{0}剩余'], noQuota: ['Quota unavailable', '暂无配额数据'],
   days: ['{0}d', '{0}天'], hours: ['{0}h', '{0}小时'], minutes: ['{0}m', '{0}分钟'],
   burst: ['Hourly usage', '每小时用量'], heat: ['Weekly activity', '一周活跃度'],
   models: ['Model breakdown', '模型明细'], model: ['Model', '模型'], provider: ['Provider', '引擎'],
@@ -49,7 +49,11 @@ const messages = {
   axes: ['Input tokens / cache hit rate', '输入 Token 数 / 缓存命中率'],
   engineSignal: ['Provider activity', '引擎活跃状态'], descending: ['Sort by {0}', '按{0}排序'],
   missing: ['Session unavailable', '会话不可用'], bootFailed: ['Could not connect to the host', '无法连接宿主'],
-  fiveHour: ['5h', '5小时'], sevenDay: ['7d', '7天'],
+  pet: ['🐾 Pet', '🐾 换宠物'], resetPet: ['Reset Lulu', '恢复 Lulu'],
+  petSize: ['Choose an image of 15 MB or less.', '请选择不超过 15 MB 的图片。'],
+  petInvalid: ['Could not read this image. Try a PNG or JPEG.', '无法读取图片，请尝试 PNG 或 JPEG。'],
+  petStorage: ['Storage unavailable. This change applies to this session.', '本地存储不可用，本次更改仅在当前会话生效。'],
+  cacheHit: ['Cache hit', '缓存命中'],
 } as const satisfies Record<string, readonly [string, string]>;
 
 export type Key = keyof typeof messages;

@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from server.ledger import UsageLedger
@@ -27,6 +28,10 @@ class WebKitTests(unittest.TestCase):
             for engine, rate in zip(("antigravity","codex","claude"),(.22,.55,.9229)):
                 cockpit["summary"]["by_engine"][engine]["input_cache_read_rate"] = rate
             cockpit["codex_rate_limit"].update(sampled_at="12:00",window_minutes=300,used_percent=32,resets_at=1)
+            future = int(time.time()) + 86400
+            cockpit["codex_rate_limit"]["secondary"] = dict(window_minutes=10080, used_percent=75, resets_at=future)
+            cockpit["claude_rate_limit"].update(sampled_at="12:00", five_hour_percent=0, five_hour_resets_at=future,
+                                              seven_day_percent=90, seven_day_resets_at=future)
             payload = dict(cockpit=cockpit, overview=project_overview(ledger.sessions.values(),0),
                            selected_detail=ledger.sessions["ui-session"], pricing=ledger.pricing)
             app = (ROOT/"server/app.html").read_text()
@@ -35,10 +40,13 @@ class WebKitTests(unittest.TestCase):
             (data/"host.html").write_text(host.replace("APP_SOURCE",escape(app)).replace("DASHBOARD",escape(payload)))
             exe = data/"probe"
             subprocess.run(["clang", "-Wno-deprecated-declarations", str(ROOT/"tests/webkit_probe.m"),
-                            "-framework","Cocoa","-framework","WebKit","-o",str(exe)], check=True)
-            for width in (1100,380):
-                with self.subTest(width=width):
-                    run = subprocess.run([str(exe),str(data/"host.html"),str(width)],
+                            "-framework","Cocoa","-framework","WebKit","-framework","UniformTypeIdentifiers","-o",str(exe)], check=True)
+            cases = [(width, []) for width in (1280, 1100, 600, 380)]
+            # A persistent scrollbar puts the Chinese upload control at the end of its row.
+            cases.append((380, ["-AppleShowScrollBars", "Always", "-AppleLanguages", "(zh-CN)"]))
+            for width, preferences in cases:
+                with self.subTest(width=width, preferences=preferences):
+                    run = subprocess.run([str(exe),str(data/"host.html"),str(width), *preferences],
                                          capture_output=True,text=True,check=True,timeout=15)
                     result = json.loads(run.stdout)
                     self.assertNotIn("error",result)

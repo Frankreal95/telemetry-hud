@@ -51,18 +51,92 @@ async function inspect() {
   const rects = sel => all(sel).map(n=>n.getBoundingClientRect());
   const align = sel => Math.max(...rects(sel).map(r=>r.y)) - Math.min(...rects(sel).map(r=>r.y)) < 1;
   const fits = () => doc.documentElement.scrollWidth === doc.documentElement.clientWidth;
-  checks.geometry = fits() && (innerWidth > 520 ? align('.hero strong') && align('.hero svg') :
-    rects('.provider').every((r,i,rs)=>!i || r.y>=rs[i-1].bottom));
-  checks.rates = all('.hero text').map(el=>el.textContent).join(',')==='22.00%,55.00%,92.29%';
-  checks.reset = /Resetting now|即将重置/.test(q('.codex .sub').textContent);
+  const cards = all('.provider'), box = el => el.getBoundingClientRect();
+  const geometry = () => fits() && cards.length===3 && cards.every((card,i) => {
+    if (Array.from(card.children).map(el=>el.className).join()!=='stage,provider-heading,hero,gauges') return false;
+    const [stage,heading,hero,gauges] = Array.from(card.children,box);
+    const [count,meta] = Array.from(card.querySelector('.hero').children,box);
+    const [battery,quota] = Array.from(card.querySelector('.gauges').children,box);
+    const previous = i && innerWidth<=520 ? box(cards[i-1]) : box(q('.kpis'));
+    const pets = Array.from(card.querySelectorAll('[data-pose]'),box);
+    return stage.height===72 && heading.top>=stage.bottom && hero.top>=heading.bottom && gauges.top>=hero.bottom &&
+      Math.min(stage.top,...pets.map(p=>p.top))>previous.bottom && count.right<=meta.left &&
+      battery.right<=quota.left && battery.left>=gauges.left && quota.right<=gauges.right &&
+      Math.abs((battery.top+battery.bottom-quota.top-quota.bottom)/2)<1 &&
+      Math.abs(gauges.bottom-box(card).bottom)<1 && box(q('.columns')).top>=gauges.bottom;
+  }) && (innerWidth<=520 || ['.hero strong','.gauges','.quota svg'].every(align));
+  checks.geometry = geometry();
+  checks.rates = all('.battery .pct').map(el=>el.textContent).join(',')==='22.00%,55.00%,92.29%';
+  checks.batteries = all('.battery').every(el=>
+    el.querySelectorAll('g rect[fill="var(--line)"]').length===10 &&
+    ['Cache hit','缓存命中'].includes(el.querySelector('small').textContent) &&
+    box(el.querySelector('svg')).right<=box(el.querySelector('.pct')).left);
+  checks.reset = /Resets in|后重置/.test(q('.codex .sub').textContent);
+  const rings = all('.quota text');
+  checks.quota = rings.map(el=>el.textContent).join(',')==='—,25%,100%' &&
+    !!q('.antigravity .quota [stroke-dasharray="2 3"]') && !!q('.codex .quota [stroke="#b7791f"]') &&
+    q('.claude .sub').textContent.endsWith(' · 10%') && all('.quota small').map(el=>el.textContent).join()==='—,7D,5H' &&
+    /Quota unavailable|暂无配额数据/.test(q('.antigravity .quota title').textContent) &&
+    rects('.quota svg').every(r=>r.width===34 && r.height===34);
+  checks.fireOnlyCooking = all('.stage canvas').length===1 && !!q('.cooking canvas') &&
+    !q('.simmering canvas,.idle canvas,.simmering radialGradient,.idle radialGradient');
+  checks.breakout = cards.every(card=>{
+    const rim = win.getComputedStyle(card,'::before'), top = box(card).top+26;
+    return rim.top==='26px' && rim.bottom==='0px' && Array.from(card.querySelectorAll('[data-pose]'),box).some(p=>p.top<top) &&
+      box(card.querySelector('.pedestal ellipse')).bottom>top;
+  }) && box(q('.cooking canvas')).top<box(q('.cooking').closest('.provider')).top+26;
   checks.stage = rects('.stage').every(r=>r.height===72) &&
     all('.stage').map(n=>n.querySelectorAll('[data-pose]').length).join(',')==='4,2,2';
   const canvas = q('canvas'), initialLang = doc.documentElement.lang;
   click('lang');
+  checks.translatedGeometry = geometry();
   checks.language = doc.documentElement.lang !== initialLang && canvas === q('canvas');
   checks.preference = win.localStorage.getItem('hud.lang')===doc.documentElement.lang;
   click('theme');
   checks.dark = doc.documentElement.dataset.theme === 'dark';
+  const upload = q('.settings input[type=file]'), actor = q('[data-pose]');
+  const uploadFile = file => {
+    const transfer = new win.DataTransfer();
+    transfer.items.add(file);
+    upload.files = transfer.files;
+    upload.dispatchEvent(new win.Event('change', {bubbles:true}));
+  };
+  // Valid 80×60 PNG, also exercises cropping from a non-square source.
+  const blob = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAFAAAAA8CAIAAAB+RarbAAAAYElEQVR4nO3PAQkAIBDAQCuZ20S2MYawP1iA3bpnj2p9PwAGBgYGBgYeE3A94HrA9YDrAdcDrgdcD7gecD3gesD1gOsB1wOuB1wPuB5wPeB6wPWA6wHXA64HXA+4HnC9B+3qA6EzIoW9AAAAAElFTkSuQmCC'), c=>c.charCodeAt(0));
+  win.testMotion.matches=true;
+  win.testMotion.dispatchEvent(new win.Event('change'));
+  const phase = actor.style.transform;
+  upload.focus();
+  uploadFile(new win.File([blob], 'pet.png', {type:'image/png'}));
+  for (let i=0; !q('.art image') && i<50; i++) await wait(20);
+  const url = win.localStorage.getItem('hud.pet'), resetPet = q('[data-action=resetPet]');
+  checks.petUpload = !!resetPet && !!url && url.length<=7400 && all('.art image').length===3 &&
+    all('.art image').every(img=>img.getAttribute('href')===url) && doc.activeElement===upload &&
+    actor===q('[data-pose]') && canvas===q('canvas');
+  if (url) {
+    const img = new win.Image();
+    img.src=url;
+    await img.decode();
+    const output=doc.createElement('canvas');
+    output.width=output.height=img.width;
+    const ctx=output.getContext('2d');
+    ctx.drawImage(img,0,0);
+    const pixel = (x,y) => Array.from(ctx.getImageData(x,y,1,1).data);
+    const [r,g,b] = pixel(48,48);
+    checks.petPixels = img.width===96 && img.height===96 && r>180 && g>130 && b<100 &&
+      pixel(48,2).slice(0,3).every(v=>v>230) && pixel(48,94)[0]>pixel(48,94)[2];
+  }
+  if (resetPet) resetPet.click();
+  checks.petReset = !q('[data-action=resetPet]') && !q('.art image') && !win.localStorage.getItem('hud.pet') &&
+    q('[data-pose] .bob use').getAttribute('href')==='#pose-peace' && actor===q('[data-pose]') && canvas===q('canvas');
+  checks.petPhase = phase===actor.style.transform;
+  win.testMotion.matches=false;
+  win.testMotion.dispatchEvent(new win.Event('change'));
+  uploadFile(new win.File(['invalid'], 'bad.png', {type:'image/png'}));
+  for (let i=0; q('#status').hidden && i<50; i++) await wait(20);
+  checks.badPet = !q('#status').hidden && !q('.art image');
+  uploadFile(new win.File([new Uint8Array(15*1024*1024+1)], 'large.png', {type:'image/png'}));
+  checks.largePet = q('#status').textContent.includes('15 MB') && !q('[data-action=resetPet]');
   click('tab','cache');
   await wait(80);
   checks.diagnostics = !!q('.hit-line') && fits();
@@ -70,7 +144,7 @@ async function inspect() {
   await wait(60);
   checks.message = message?.content?.[0]?.text.includes(payload.selected_detail.title);
   click('tab','pricing');
-  const input = q('input');
+  const input = q('#pricing input');
   input.focus();
   input.value = '3.75';
   input.dispatchEvent(new win.Event('input',{bubbles:true}));
@@ -81,7 +155,7 @@ async function inspect() {
   Object.defineProperty(doc,'hidden',{configurable:true,value:false});
   doc.dispatchEvent(new win.Event('visibilitychange'));
   await wait(120);
-  checks.draft = polls>0 && input===q('input') && doc.activeElement===input &&
+  checks.draft = polls>0 && input===q('#pricing input') && doc.activeElement===input &&
     input.value==='3.75' && scroll.scrollTop===before && fits();
   input.value = '-1';
   click('save');
@@ -102,21 +176,71 @@ async function inspect() {
   // against its monotonic clock, including repeated notifications between frame deadlines.
   for (let i=0;i<12;i++) { resize(); await wait(23); }
   const paced = (times,fps) => times.length >= 2 && times.every((t,i)=>!i || t-times[i-1] >= 1000/fps-2);
-  checks.frames = paced(paints.antigravity,24) && paced(paints.codex,8) && paints.claude.length===0;
+  checks.frames = paced(paints.antigravity,24) && paints.codex.length===0 && paints.claude.length===0;
   visible(false);
   const count = () => paints.antigravity.length + paints.codex.length;
+  const paused = () => all('.bob').every(el=>win.getComputedStyle(el).animationPlayState==='paused');
   let n=count();
   await wait(150);
-  checks.offscreenPause = count()===n;
+  checks.offscreenPause = count()===n && paused();
   win.testMotion.matches=true;
   visible(true);
   await wait(150);
-  checks.motionPause = count()===n;
+  checks.motionPause = count()===n && paused();
   Object.defineProperty(doc,'hidden',{configurable:true,value:true});
   win.testMotion.matches=false;
   resize();
   await wait(150);
-  checks.hiddenPause = count()===n;
+  checks.hiddenPause = count()===n && paused();
+  // Advance the real scheduler against a controlled clock so frame throttling cannot skew rad/s.
+  Object.defineProperty(doc,'hidden',{configurable:true,value:false});
+  let clock = win.performance.now();
+  Object.defineProperty(win.performance, 'now', { configurable:true, value:() => clock });
+  const runners = all('.hearth.cooking [data-pose]');
+  const layers = new Set();
+  function angle() {
+    const actor = runners[0], style = win.getComputedStyle(actor);
+    const matrix = new win.DOMMatrix(style.transform);
+    const front = style.zIndex === '3';
+    layers.add(style.zIndex);
+    const radius = box(actor.closest('.hearth')).width * .39;
+    const a = Math.acos(Math.max(-1, Math.min(1, matrix.e / radius)));
+    return front ? a : 2 * Math.PI - a;
+  }
+  async function travel(burn) {
+    win.testMotion.matches = true;
+    resize();
+    payload.cockpit.burn_tokens_per_min.antigravity = burn;
+    doc.dispatchEvent(new win.Event('visibilitychange'));
+    await wait(100);
+    win.testMotion.matches = false;
+    visible(true);
+    const start = angle();
+    for (let i=0; i<20; i++) { clock += 50; resize(); angle(); }
+    return (angle() - start + 2 * Math.PI) % (2 * Math.PI);
+  }
+  // The next two poll responses exercise the missing, expired and fallback windows in a running app.
+  const cx = payload.cockpit.codex_rate_limit, cc = payload.cockpit.claude_rate_limit;
+  delete cx.secondary;
+  cc.five_hour_resets_at=1;
+  payload.cockpit.summary.by_engine.claude.input_cache_read_rate=null;
+  const light = await travel(0);
+  checks.expiredQuota = !!q('.codex .quota [stroke-dasharray="2 3"]') && q('.claude .quota text').textContent==='—' &&
+    q('.claude .battery .pct').textContent==='—' && /Window expired|窗口已到期/.test(q('.codex .sub').textContent);
+  cx.resets_at=Date.now()/1000+3600;
+  cx.used_percent=90;
+  cc.five_hour_resets_at=cx.resets_at;
+  cc.five_hour_percent=null;
+  const heavy = await travel(240000);
+  checks.quotaFallback = q('.codex .quota text').textContent==='10%' && !!q('.codex .quota [stroke="#b44935"]') &&
+    q('.codex .quota small').textContent==='5H' && q('.claude .quota text').textContent==='—';
+  checks.burnSpeed = Math.abs(light - .9) < .01 && Math.abs(heavy - 3.4) < .01;
+  checks.depth = layers.has('1') && layers.has('3') && win.getComputedStyle(canvas).zIndex === '2' &&
+    runners.every(actor => {
+      const style = win.getComputedStyle(actor), scale = new win.DOMMatrix(style.transform).a;
+      return style.zIndex === '1' ? scale >= .749 && scale <= .851 : scale >= .949 && scale <= 1.101;
+    });
+  checks.orbitIdentity = runners[0] === q('.hearth.cooking [data-pose]') && canvas === q('canvas');
   checks.offline = !win.performance.getEntriesByType('resource').some(r=>/^https?:/.test(r.name));
   window.testResult = JSON.stringify(checks);
 }

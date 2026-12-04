@@ -80,7 +80,9 @@ class RollupTests(unittest.TestCase):
         # Same timestamp and same six-character display prefix, distinct session.
         self.append(self.now-1000,"d",100,0,0,path=self.cc.with_name("unique-other.jsonl"))
         self.ledger.sync_active()
-        d = self.ledger.query_cockpit("24h",self.pricing)["cache_diagnostics"]
+        cockpit = self.ledger.query_cockpit("24h", self.pricing)
+        self.assertEqual(cockpit["burn_tokens_per_min"], {"antigravity": 0, "codex": 0, "claude": 1103})
+        d = cockpit["cache_diagnostics"]
         g = d["global"]
         self.assertAlmostEqual(g["net_savings_usd"],(450-5000)/1e6)
         self.assertAlmostEqual(g["saved"],450/1e6)

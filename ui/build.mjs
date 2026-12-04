@@ -21,7 +21,12 @@ const htmlTemplate = fs.readFileSync(path.join(srcDir, 'index.html'), 'utf8');
 const jsText = jsResult.outputFiles[0].text;
 
 // Use function replacement to avoid '$' pattern interpretation in String.prototype.replace
+// Use the same offline pose sprite in the live dashboard and its illustrated showcase.
+const showcase = fs.readFileSync(path.resolve(__dirname, '../assets/lulu-showcase.svg'), 'utf8');
+const sprite = showcase.match(/<defs id="lulu-art">[\s\S]*?<\/defs>/)?.[0];
+if (!sprite) throw new Error('Missing Lulu pose sprite in assets/lulu-showcase.svg');
 const finalHtml = htmlTemplate
+  .replace('<!--__LULU_ART__-->', () => sprite)
   .replace('/*__INLINE_CSS__*/', () => cssText)
   .replace('/*__INLINE_JS__*/', () => jsText);
 
