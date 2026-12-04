@@ -31,6 +31,9 @@ class TestMcpStdio(unittest.TestCase):
                 env["TELEMETRY_HUD_DATA_DIR"] = data_dir
                 env["TELEMETRY_HUD_BRAIN_DIR"] = brain_dir
 
+                for source in ("CODEX", "CLAUDE", "CLAUDE_ADVISOR"):
+                    env[f"TELEMETRY_HUD_{source}_DIR"] = str(Path(data_dir) / source)
+
                 params = StdioServerParameters(
                     command=sys.executable,
                     args=[str(SERVER_SCRIPT), f"--data_dir={data_dir}", f"--brain_dir={brain_dir}"],
@@ -55,6 +58,15 @@ class TestMcpStdio(unittest.TestCase):
                         tools_res = await session.list_tools()
                         tools_by_name = {t.name: t for t in tools_res.tools}
                         self.assertIn("open_dashboard", tools_by_name)
+                        signatures = {
+                            "open_dashboard": {"conversation_id", "days", "window"},
+                            "get_overview": {"days", "model_filter"},
+                            "get_conversation_detail": {"conversation_id"},
+                            "get_pricing": set(), "save_pricing": {"pricing"},
+                            "get_usage_cockpit": {"window"},
+                            "poll_usage_delta": {"since_seq", "window", "last_bucket_minute"},
+                        }
+                        self.assertEqual({n: set(t.inputSchema["properties"]) for n, t in tools_by_name.items()}, signatures)
                         open_tool = tools_by_name["open_dashboard"]
                         meta = getattr(open_tool, "meta", None) or {}
                         self.assertEqual(meta.get("ui", {}).get("resourceUri"), "ui://telemetry-hud/app.html")
@@ -62,12 +74,56 @@ class TestMcpStdio(unittest.TestCase):
                         types = {ep.get("type") for ep in entrypoints}
                         self.assertEqual(types, {"aux_pane", "global"})
 
-                        dash_res = await session.call_tool("open_dashboard", {})
+                        dash_res = await session.call_tool("open_dashboard", {"days": 0})
                         self.assertFalse(dash_res.isError)
                         dash_data = dash_res.structuredContent or json.loads(dash_res.content[0].text)
+                        self.assertEqual(json.loads(dash_res.content[0].text), dash_data)
                         self.assertIn("overview", dash_data)
                         self.assertGreater(dash_data["overview"]["kpis"]["cache_hit_rate"], 0.0)
 
+                        self.assertEqual(set(dash_data), {
+                            "selected_detail", "selected_conversation_id", "pricing", "cockpit", "overview", "summary"
+                        })
+                        async def call(name, **kwargs):
+                            result = await session.call_tool(name, kwargs)
+                            self.assertFalse(result.isError)
+                            return result.structuredContent or json.loads(result.content[0].text)
+
+                        detail = await call("get_conversation_detail", conversation_id="conv-stdio-001")
+                        golden = json.loads((ROOT / "tests/fixtures/ag_dashboard.json").read_text())
+                        def assert_snapshot(value, expected):
+                            if isinstance(expected, dict):
+                                for k, v in expected.items():
+                                    with self.subTest(field=k):
+                                        assert_snapshot(value[k], v)
+                            elif isinstance(expected, list):
+                                self.assertEqual(len(value), len(expected))
+                                for item, reference in zip(value, expected):
+                                    assert_snapshot(item, reference)
+                            else:
+                                self.assertEqual(value, expected)
+                        for field, expected in golden.items():
+                            assert_snapshot(dash_data[field], expected)
+                        self.assertEqual(detail, dash_data["selected_detail"])
+                        self.assertEqual(dash_data["selected_conversation_id"], "conv-stdio-001")
+                        self.assertEqual(detail["skill_counts"], {"auth-audit": 1})
+                        self.assertEqual([s["total_input"] for s in detail["steps"]], [18500, 22100])
+                        overview = await call("get_overview", days=0)
+                        self.assertEqual(overview, dash_data["overview"])
+                        self.assertEqual(overview["kpis"]["total_cache_read_tokens"], 20300)
+                        self.assertEqual(set(overview), {"days", "model_filter", "available_models", "kpis",
+                            "cache_diagnostics", "daily_series", "model_breakdown", "tool_stats",
+                            "skill_subagent_stats", "conversations"})
+                        cockpit = await call("get_usage_cockpit", window="24h")
+                        self.assertTrue({"summary", "hours_24", "heatmap_7x24", "activity", "coverage",
+                            "top_peaks", "claude_rate_limit", "codex_rate_limit", "claude_rolling_5h"} <= cockpit.keys())
+                        delta = await call("poll_usage_delta", since_seq=cockpit["seq"],
+                                           last_bucket_minute=cockpit["bucket_minute"])
+                        self.assertTrue(delta["unchanged"])
+                        self.assertEqual(set(delta), {"unchanged", "seq", "bucket_minute", "activity",
+                                                      "zst_done", "zst_failed", "zst_total"})
+                        self.assertEqual(set(await call("poll_usage_delta")), {"unchanged", "cockpit"})
+                        self.assertEqual(set(await call("get_pricing")), {"pricing", "defaults"})
                         ov_res = await session.call_tool("get_overview", {"days": 0})
                         self.assertFalse(ov_res.isError)
 
@@ -81,6 +137,8 @@ class TestMcpStdio(unittest.TestCase):
                         self.assertFalse(save_res.isError)
                         save_data = save_res.structuredContent or json.loads(save_res.content[0].text)
                         self.assertTrue(save_data.get("saved"))
+                        self.assertEqual(set(save_data), {"saved", "pricing"})
+                        self.assertEqual((await call("get_pricing"))["pricing"]["default"]["input"], 1.5)
 
         asyncio.run(run_check())
 

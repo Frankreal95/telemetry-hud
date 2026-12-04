@@ -1,88 +1,41 @@
-# Telemetry HUD (Antigravity Prompt Cache & Cost Diagnostics)
+# Telemetry HUD v3
 
-A **100% local, read-only** MCP App plugin for **Google Antigravity** that renders directly inside the Antigravity side pane (`aux_pane`).
+An offline MCP App for the Antigravity side pane. See how many tokens each engine used, what that usage would cost at API rates, and where prompt caching saved money.
 
-> **Why did your Prompt Cache hit rate drop from 90%+ to 86%?**
-> Warm consecutive turns still hit **95%+**. Most cache drain comes from two silent culprits: **mid-session model switching** (isolated KV caches across models) and **idle TTL expiration (>5m)** on large contexts—while naive log parsers also inflate "tool errors" by counting background `RUNNING` tasks as failures.
+![Telemetry HUD v3 — Animated Lulu & 3-Engine Cockpit](assets/lulu-showcase.svg)
 
----
+## Inside the cockpit
 
-## Dashboard Preview
+- **3-engine unified cockpit.** Compare Google Antigravity, OpenAI Codex CLI, and Anthropic Claude Code side by side. Select an engine to see its per-model breakdown.
+- **Live Lulu & DOOM pixel-fire oven.** Each engine has its own activity scene. Lulu hops over flames while **Cooking**, writes or stirs a bowl while **Simmering**, and drinks tea or naps while **Idle**.
+- **Unified cache hit rate & drop diagnostics.** Across all three engines, `input_cache_read_rate` divides cached input reads by total input. Net savings includes 5-minute and 1-hour cache-write premiums and can be negative. Compare adjacent samples to locate a drop, then drill into Antigravity turns, tool calls, and skills.
+- **392× faster hot path & 50.5% leaner code.** SQLite WAL hourly rollups and a versioned cache brought dashboard hot p95 from 404.6 ms to 1.03 ms in the v3 reference benchmark. The code reduction covers the eight production source files.
+- **Bilingual controls & dual themes.** Switch instantly between **EN / 中文** and choose Tesla Mint or Obsidian Dark.
+- **100% offline & private.** The dashboard makes zero network calls. Its self-contained UI uses a `default-src 'none'` Content Security Policy. Prompts and conversation titles stay out of SQLite and its WAL.
 
-### Overview · Global KPIs & Uncached Token Attribution
-![Telemetry HUD Overview](assets/dashboard-overview.png)
+## Install
 
-### Session Detail · Per-Turn Drop Timeline & Root Cause Badges
-![Telemetry HUD Session Detail](assets/dashboard-detail.png)
-
----
-
-## How It Works
-
-![How Telemetry HUD Diagnoses Prompt Cache Drain](assets/how-it-works.png)
-
----
-
-## What You Get After Installing
-
-1. **Uncached Token Attribution** — Splits every input token into 4 buckets (`In-Session Model Switch`, `Idle TTL Expired (>5m)`, `Warm Active (≤5m)`, `First-Turn Cold Base`) so you know *why* cache missed.
-2. **Per-Turn Cache Drop Timeline** — Visualizes hit-rate drops vs. context size growth and tags exact turns with `Model Switch`, `TTL Expired`, or `Context Spike`.
-3. **Accurate 1:1 Tool & Exit Auditing** — Separates async `RUNNING` background tasks and shell `exit != 0` codes from genuine protocol errors, attributing failures 1:1 instead of blaming parallel sibling tools.
-4. **Tiered Model Cost & Savings Estimator** — Preconfigured tiered pricing for Gemini 4 / 3.8 / 2.5 and Claude families, editable live in the **Pricing** tab (`pricing.json`).
-5. **1-Click Chat Diagnosis & Bilingual UI** — Send a structured optimization summary straight to your active chat, and toggle between **EN / 中文** in the header.
-
----
-
-## Installation
-
-### Prerequisites
-- **Google Antigravity** desktop app
-- **Python 3.10+**
-- Recommended: [`uv`](https://docs.astral.sh/uv/) (if `uv` is not installed, `install.py` automatically falls back to your Python environment or creates an isolated `.venv` inside the plugin folder)
-
-### One-Command Install (macOS / Linux / Windows)
+With Google Antigravity and Python 3.10+ installed, download or clone this repository. From its root, run:
 
 ```bash
-git clone https://github.com/Frankreal95/telemetry-hud.git
-cd telemetry-hud
 python3 install.py
 ```
 
-*(On Windows, run `python install.py` if `python3` is not aliased.)*
+On Windows, use `python install.py`. The installer prefers `uv` and can create a local virtual environment. Reload plugins or restart Antigravity, then open **Telemetry HUD** in the side pane. To remove it, run `python3 install.py --uninstall`.
 
-To uninstall cleanly:
+The ledger reads local Antigravity, Codex CLI, and Claude Code logs. For optional Claude stream logs, set `TELEMETRY_HUD_CLAUDE_STREAMS_DIR` in the MCP server environment to a directory with one `<run>/stream.jsonl` file per run. It defaults to `~/.claude/stream-runs`. Edit model rates in the **Pricing** tab.
 
-```bash
-python3 install.py --uninstall
-```
-
-### Usage in Antigravity
-1. Reload plugins or restart Antigravity after running `install.py`.
-2. Open the **Telemetry HUD** panel from the side-pane entrypoints, or ask the agent:
-   - `"Open the Telemetry HUD dashboard"`
-   - `"Diagnose my cache hit rate and token cost over the last 7 days"`
-   - `"Show which turn caused a cache drop in the latest session"`
-
----
-
-## Privacy & Security
-
-- **100% Local Read-Only**: Reads only `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` on your machine.
-- **Zero Network Calls / Zero Telemetry**: The MCP server makes no outbound HTTP requests and ships as a single self-contained `app.html` bundle.
-- **No Lock-In**: Custom model pricing is stored locally in `pricing.json` inside the plugin's data directory.
-
----
-
-## Development & Tests
+## Development
 
 ```bash
-# Run unit & MCP stdio protocol tests (100% synthetic fixtures)
-python3 -m unittest discover -s tests -v
+# Run the tests
+uv run --with "mcp>=1.2.0,<2" python -m unittest discover -s tests -v
 
-# Rebuild single-file UI bundle (requires Node.js)
-cd ui && npm install && node build.mjs
+# Benchmark hot handlers and stdio using an isolated ledger copy
+uv run --with "mcp>=1.2.0,<2" python tests/bench_dashboard.py
+
+# Rebuild the bundled UI
+cd ui && npm ci && node build.mjs
 ```
 
-## License
-
-[MIT](LICENSE)
+[MIT License](LICENSE)

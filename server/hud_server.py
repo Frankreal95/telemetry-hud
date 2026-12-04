@@ -1,170 +1,153 @@
-"""Antigravity Telemetry HUD MCP App Server."""
-
-from __future__ import annotations
-
+"""Offline Telemetry HUD MCP App."""
 import argparse
+from functools import lru_cache, wraps
+import json
 import os
 from pathlib import Path
 import sys
+from threading import Lock
+import time
 from typing import Any
 
-# Ensure parent plugin directory is on sys.path when invoked as a script.
-_SERVER_DIR = Path(__file__).resolve().parent
-_ROOT_DIR = _SERVER_DIR.parent
-if str(_ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(_ROOT_DIR))
-
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, TextContent
 
-from server.parser import load_conversation_detail, load_overview
-from server.pricing import get_default_pricing, load_pricing, save_pricing as persist_pricing
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from server.ledger import DEFAULT_DIRS, UsageLedger  # noqa: E402
+from server.parser import load_conversation_detail, project_overview  # noqa: E402
+from server.pricing import get_default_pricing, load_pricing, save_pricing as persist_pricing  # noqa: E402
 
 APP_URI = "ui://telemetry-hud/app.html"
-
-
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Antigravity Telemetry HUD MCP Server")
-    parser.add_argument(
-        "--data_dir",
-        default=os.environ.get("TELEMETRY_HUD_DATA_DIR", ""),
-        help="Persistent data directory for pricing.json",
-    )
-    parser.add_argument(
-        "--brain_dir",
-        default=os.environ.get(
-            "TELEMETRY_HUD_BRAIN_DIR",
-            str(Path.home() / ".gemini" / "antigravity" / "brain"),
-        ),
-        help="Antigravity brain directory containing conversation transcripts",
-    )
-    args, _unknown = parser.parse_known_args()
-    return args
-
-
-_ARGS = _parse_args()
-_DATA_DIR = Path(_ARGS.data_dir) if _ARGS.data_dir else (_ROOT_DIR / ".data")
-_BRAIN_DIR = Path(_ARGS.brain_dir)
-
 mcp = FastMCP("telemetry-hud")
+parser = argparse.ArgumentParser(description=__doc__)
+for source, default in dict(DEFAULT_DIRS, data=ROOT / ".data").items():
+    parser.add_argument(f"--{source}_dir", type=Path,
+                        default=os.environ.get(f"TELEMETRY_HUD_{source.upper()}_DIR") or default)
+dirs = vars(parser.parse_known_args()[0])
+_LEDGER = None
+_init = Lock()
 
 
-def _app_html_path() -> Path:
-    override = os.environ.get("TELEMETRY_HUD_APP_HTML", "").strip()
-    if override:
-        return Path(override)
-    return _SERVER_DIR / "app.html"
+def _get_ledger():
+    global _LEDGER
+    if _LEDGER is None or not _LEDGER.ready.is_set():
+        with _init:
+            if _LEDGER is None:
+                _LEDGER = UsageLedger(**dirs, enable_zst_backfill=os.getenv("TELEMETRY_HUD_DISABLE_ZST") != "1")
+            _LEDGER.start()
+    if _LEDGER.failure and not _LEDGER.synced:
+        raise RuntimeError("Telemetry indexing failed") from _LEDGER.failure
+    return _LEDGER
 
 
-@mcp.resource(
-    APP_URI,
-    name="Telemetry HUD",
-    mime_type="text/html;profile=mcp-app",
-    meta={"ui": {"prefersBorder": False}},
-)
+@mcp.resource(APP_URI, name="Telemetry HUD", mime_type="text/html;profile=mcp-app",
+              meta={"ui": {"prefersBorder": False}})
 def app_html() -> str:
-    """Serve the single-file MCP App HTML document."""
-    path = _app_html_path()
-    if not path.exists():
-        return "<!doctype html><html><body><p>Telemetry HUD UI bundle missing.</p></body></html>"
-    return path.read_text(encoding="utf-8")
+    path = Path(os.getenv("TELEMETRY_HUD_APP_HTML") or ROOT / "server/app.html")
+    return path.read_text(encoding="utf-8") if path.exists() else "<html><body>Telemetry HUD UI bundle missing.</body></html>"
 
 
-@mcp.tool(
-    name="open_dashboard",
-    title="Telemetry HUD",
-    description="Open the Telemetry HUD dashboard showing prompt cache hit rate, token cost, and agent efficiency.",
-    meta={
-        "ui": {"resourceUri": APP_URI},
-        "com.google.antigravity/ui": {
-            "entrypoints": [
-                {"type": "aux_pane", "title": "Telemetry HUD"},
-                {"type": "global", "title": "Telemetry HUD"},
-            ]
-        },
-    },
-)
-def open_dashboard(
-    conversation_id: str | None = None, days: int = 14
-) -> dict[str, Any]:
-    """Return initial overview telemetry and optional selected conversation ID."""
-    pricing = load_pricing(_DATA_DIR)
-    overview = load_overview(_BRAIN_DIR, pricing, days=days)
-    selected_id = conversation_id
-    if not selected_id and overview["conversations"]:
-        selected_id = overview["conversations"][0]["conversation_id"]
-    selected_detail = (
-        load_conversation_detail(_BRAIN_DIR, pricing, selected_id)
-        if selected_id
-        else None
-    )
-    kpis = overview["kpis"]
-    warm_rate = overview.get("cache_diagnostics", {}).get("warm_hit_rate", kpis["cache_hit_rate"])
-    summary_text = (
-        f"Last {days} days across {kpis['conversation_count']} sessions: "
-        f"global cache hit rate {kpis['cache_hit_rate'] * 100:.1f}% "
-        f"(warm active {warm_rate * 100:.1f}%), "
-        f"est. cost ${kpis['actual_cost']:.4f} (saved ${kpis['cache_savings']:.4f}), "
-        f"{kpis['tool_call_count']} tool calls with {kpis['execution_success_rate'] * 100:.1f}% success rate "
-        f"({kpis['error_count']} protocol errors)."
-    )
-    return {
-        "summary": summary_text,
-        "overview": overview,
-        "selected_conversation_id": selected_id,
-        "selected_detail": selected_detail,
-        "pricing": pricing,
-    }
+def get_usage_cockpit(window: str = "24h") -> dict[str, Any]:
+    ledger = _get_ledger()
+    return ledger.query_cockpit(window, ledger.pricing)
 
 
-@mcp.tool(
-    name="get_overview",
-    title="Get Telemetry Overview",
-    description="Query aggregated cache hit rate, token cost, and agent behavior telemetry.",
-    meta={"ui": {"visibility": ["app", "model"]}},
-)
+@lru_cache(maxsize=24)
+def _snapshot(ledger, seq, prices, minute, days, model, window, conversation_id):
+    if window is None:
+        if days == 14 and model in (None, "all"):
+            return ledger.overview
+        return project_overview(ledger.sessions.values(), days, model)
+    overview = _snapshot(ledger, seq, prices, minute, days, None, None, None)
+    selected = conversation_id or next((c["conversation_id"] for c in overview["conversations"]), None)
+    k = overview["kpis"]
+    summary = (f"Last {days} days across {k['conversation_count']} sessions: "
+               f"cache hit rate {k['cache_hit_rate']:.1%}, estimated cost ${k['actual_cost']:.4f}, "
+               f"{k['tool_call_count']} tool calls ({k['error_count']} protocol errors).")
+    return dict(summary=summary, cockpit=ledger.query_cockpit(window, ledger.pricing), overview=overview,
+                selected_conversation_id=selected, selected_detail=get_conversation_detail(selected) if selected else None,
+                pricing=ledger.pricing)
+
+
+def _response(days, model=None, window=None, conversation_id=None):
+    ledger = _get_ledger()
+    return _snapshot(ledger, ledger.state["seq"], ledger.pricing_version, int(time.time() // 60),
+                     days, model, window, conversation_id)
+
+
+def open_dashboard(conversation_id: str | None = None, days: int = 14, window: str = "24h") -> dict[str, Any]:
+    return _response(days, window=window, conversation_id=conversation_id)
+
+
 def get_overview(days: int = 14, model_filter: str | None = None) -> dict[str, Any]:
-    """Query overview telemetry for the given time window and optional model filter."""
-    pricing = load_pricing(_DATA_DIR)
-    return load_overview(_BRAIN_DIR, pricing, days=days, model_filter=model_filter)
+    return _response(days, model_filter)
 
 
-@mcp.tool(
-    name="get_conversation_detail",
-    title="Get Conversation Telemetry Detail",
-    description="Load step-by-step cache hit rate, token usage, and tool breakdown for one conversation.",
-    meta={"ui": {"visibility": ["app"]}},
-)
 def get_conversation_detail(conversation_id: str) -> dict[str, Any]:
-    """Load step-level telemetry for a specific conversation."""
-    pricing = load_pricing(_DATA_DIR)
-    return load_conversation_detail(_BRAIN_DIR, pricing, conversation_id)
+    ledger = _LEDGER
+    if ledger and (detail := ledger.sessions.get(conversation_id)) is not None:
+        return detail
+    pricing = ledger.pricing if ledger else load_pricing(dirs["data_dir"])
+    return load_conversation_detail(dirs["brain_dir"], pricing, conversation_id)
 
 
-@mcp.tool(
-    name="get_pricing",
-    title="Get Model Pricing",
-    description="Return current model token pricing configuration (USD per 1M tokens).",
-    meta={"ui": {"visibility": ["app"]}},
-)
 def get_pricing() -> dict[str, Any]:
-    """Return current pricing table and defaults."""
-    return {
-        "pricing": load_pricing(_DATA_DIR),
-        "defaults": get_default_pricing(),
-    }
+    pricing = _LEDGER.pricing if _LEDGER else load_pricing(dirs["data_dir"])
+    return dict(pricing=pricing, defaults=get_default_pricing())
 
 
-@mcp.tool(
-    name="save_pricing",
-    title="Save Model Pricing",
-    description="Persist updated model token pricing configuration (USD per 1M tokens).",
-    meta={"ui": {"visibility": ["app"]}},
-)
 def save_pricing(pricing: dict[str, dict[str, float]]) -> dict[str, Any]:
-    """Save edited pricing table to pricing.json."""
-    saved = persist_pricing(_DATA_DIR, pricing)
-    return {"pricing": saved, "saved": True}
+    with _init:
+        saved = _LEDGER.update_pricing(pricing) if _LEDGER else persist_pricing(dirs["data_dir"], pricing)
+    return dict(pricing=saved, saved=True)
 
+
+def poll_usage_delta(since_seq: int = 0, window: str = "24h", last_bucket_minute: int = 0) -> dict[str, Any]:
+    ledger = _get_ledger()
+    return ledger.poll_delta(since_seq, window, ledger.pricing, last_bucket_minute)
+
+
+def _result(payload):
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=payload)
+
+
+@lru_cache(maxsize=8)
+def _dashboard_result(ledger, seq, prices, minute, days, window, conversation_id):
+    return _result(_snapshot(ledger, seq, prices, minute, days, None, window, conversation_id))
+
+
+@wraps(open_dashboard)
+def _wire_dashboard(conversation_id=None, days=14, window="24h"):
+    ledger = _get_ledger()
+    return _dashboard_result(ledger, ledger.state["seq"], ledger.pricing_version,
+                             int(time.time() // 60), days, window, conversation_id)
+
+
+@wraps(poll_usage_delta)
+def _wire_poll(**arguments):
+    return _result(poll_usage_delta(**arguments))
+
+
+entrypoints = [{"type": kind, "title": "Telemetry HUD"} for kind in ("aux_pane", "global")]
+tools = (
+    (open_dashboard, "Telemetry HUD", "Open the local three-engine usage dashboard and selected conversation."),
+    (get_overview, "Get Telemetry Overview", "Aggregate Antigravity cache, cost and tool usage over a day range."),
+    (get_usage_cockpit, "Get Multi-Engine Usage Cockpit", "Query usage and cache diagnostics for 5h, 24h, 7d or 30d."),
+    (get_conversation_detail, "Get Conversation Telemetry Detail", "Inspect turns and tool use in one conversation."),
+    (get_pricing, "Get Model Pricing", "Read the active rates and default prices in USD per million tokens."),
+    (save_pricing, "Save Model Pricing", "Persist model rates in the local pricing table."),
+    (poll_usage_delta, "Poll Usage Delta", "Return activity or a changed usage snapshot since the supplied version."),
+)
+for tool, title, description in tools:
+    meta = {"ui": {"visibility": ["app", "model"] if tool == get_overview else ["app"]}}
+    if tool == open_dashboard:
+        meta = {"ui": {"resourceUri": APP_URI}, "com.google.antigravity/ui": {"entrypoints": entrypoints}}
+    handler = {open_dashboard: _wire_dashboard, poll_usage_delta: _wire_poll}.get(tool, tool)
+    mcp.tool(title=title, description=description, meta=meta)(handler)
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

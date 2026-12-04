@@ -5,7 +5,7 @@
       "args": [
         "run",
         "--with",
-        "mcp>=1.2.0",
+        "mcp>=1.2.0,<2",
         "python",
         "${PLUGIN_ROOT}/server/hud_server.py",
         "--data_dir=${PLUGIN_DATA}"

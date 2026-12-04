@@ -49,7 +49,7 @@ def _resolve_mcp_config(target_dir: Path) -> dict:
                     "args": [
                         "run",
                         "--with",
-                        "mcp>=1.2.0",
+                        "mcp>=1.2.0,<2",
                         "python",
                         "${PLUGIN_ROOT}/server/hud_server.py",
                         "--data_dir=${PLUGIN_DATA}",
@@ -77,9 +77,9 @@ def _resolve_mcp_config(target_dir: Path) -> dict:
         print(f"Creating isolated virtualenv at {venv_dir} ...")
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
     if not _has_mcp_package(str(venv_py)):
-        print("Installing mcp>=1.2.0 into plugin virtualenv ...")
+        print("Installing mcp>=1.2.0,<2 into plugin virtualenv ...")
         subprocess.run(
-            [str(venv_py), "-m", "pip", "install", "--quiet", "mcp>=1.2.0"],
+            [str(venv_py), "-m", "pip", "install", "--quiet", "mcp>=1.2.0,<2"],
             check=True,
         )
     return {

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
+from tempfile import NamedTemporaryFile
 from pathlib import Path
-from typing import Any
 
 # Reference prices in USD per 1M tokens. Users can edit and persist these in pricing.json.
 DEFAULT_PRICING: dict[str, dict[str, float]] = {
@@ -18,9 +20,19 @@ DEFAULT_PRICING: dict[str, dict[str, float]] = {
     "gemini-3": {"input": 1.25, "cache_read": 0.125, "output": 5.00},
     "gemini-2.5-pro": {"input": 1.25, "cache_read": 0.3125, "output": 10.00},
     "gemini-2.5-flash": {"input": 0.15, "cache_read": 0.0375, "output": 0.60},
-    "claude-opus": {"input": 5.00, "cache_read": 0.50, "output": 25.00},
-    "claude-sonnet": {"input": 3.00, "cache_read": 0.30, "output": 15.00},
-    "claude": {"input": 3.00, "cache_read": 0.30, "output": 15.00},
+    "claude-opus": {"input": 5.00, "cache_read": 0.50, "cache_write_5m": 6.25, "cache_write_1h": 10.00, "output": 25.00},
+    "claude-sonnet": {"input": 3.00, "cache_read": 0.30, "cache_write_5m": 3.75, "cache_write_1h": 6.00, "output": 15.00},
+    "claude-haiku": {"input": 0.80, "cache_read": 0.08, "cache_write_5m": 1.00, "cache_write_1h": 1.60, "output": 4.00},
+    "claude": {"input": 3.00, "cache_read": 0.30, "cache_write_5m": 3.75, "cache_write_1h": 6.00, "output": 15.00},
+    "gpt-6.2-astra": {"input": 2.50, "cache_read": 0.25, "output": 15.00},
+    "gpt-6.2-sol": {"input": 1.50, "cache_read": 0.15, "output": 8.00},
+    "gpt-6.1-sol": {"input": 1.50, "cache_read": 0.15, "output": 8.00},
+    "gpt-6-luna": {"input": 1.00, "cache_read": 0.10, "output": 4.00},
+    "gpt-6-astra": {"input": 2.50, "cache_read": 0.25, "output": 15.00},
+    "codex-auto-review": {"input": 1.50, "cache_read": 0.15, "output": 8.00},
+    "gpt-5.4-mini": {"input": 0.40, "cache_read": 0.10, "output": 1.60},
+    "gpt-5.4": {"input": 2.50, "cache_read": 0.625, "output": 10.00},
+    "o3": {"input": 2.00, "cache_read": 0.50, "output": 8.00},
     "default": {"input": 1.25, "cache_read": 0.125, "output": 5.00},
 }
 
@@ -36,89 +48,72 @@ def _pricing_file(data_dir: str | Path | None) -> Path | None:
     return Path(data_dir) / "pricing.json"
 
 
-def _normalize_entry(entry: dict[str, Any]) -> dict[str, float]:
-    return {
-        "input": max(0.0, float(entry.get("input", 0.0))),
-        "cache_read": max(0.0, float(entry.get("cache_read", 0.0))),
-        "output": max(0.0, float(entry.get("output", 0.0))),
-    }
+def _normalize(entry):
+    fields = ("input", "cache_read", "output", "cache_write_5m", "cache_write_1h")
+    rates = {key: float(entry.get(key, 0)) for key in fields if key in fields[:3] or key in entry}
+    if not all(math.isfinite(rate) for rate in rates.values()):
+        raise ValueError("Prices must be finite")
+    return {key: max(0.0, rate) for key, rate in rates.items()}
 
 
-def load_pricing(data_dir: str | Path | None) -> dict[str, dict[str, float]]:
-    """Load pricing from <data_dir>/pricing.json, falling back to DEFAULT_PRICING."""
+def load_pricing(data_dir):
     pricing = get_default_pricing()
     path = _pricing_file(data_dir)
     if path and path.exists():
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for key, val in raw.items():
-                    if isinstance(key, str) and isinstance(val, dict):
-                        pricing[key] = _normalize_entry(val)
-        except (OSError, ValueError, TypeError):
-            pass
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            pricing.update({k: _normalize(v) for k, v in entries.items() if isinstance(v, dict)})
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logging.warning("Unable to read pricing table: %s", type(exc).__name__)
     return pricing
 
 
-def save_pricing(
-    data_dir: str | Path | None, pricing: dict[str, dict[str, Any]]
-) -> dict[str, dict[str, float]]:
-    """Validate, normalize, and persist pricing to <data_dir>/pricing.json."""
-    normalized: dict[str, dict[str, float]] = {}
-    for key, val in pricing.items():
-        if isinstance(key, str) and key.strip() and isinstance(val, dict):
-            normalized[key.strip()] = _normalize_entry(val)
-    if "default" not in normalized:
-        normalized["default"] = dict(DEFAULT_PRICING["default"])
-
+def save_pricing(data_dir, pricing):
+    normalized = {k.strip(): _normalize(v) for k, v in pricing.items()
+                  if isinstance(k, str) and k.strip() and isinstance(v, dict)}
+    normalized.setdefault("default", dict(DEFAULT_PRICING["default"]))
     path = _pricing_file(data_dir)
     if path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(normalized, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        with NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as tmp:
+            json.dump(normalized, tmp, ensure_ascii=False, indent=2)
+        Path(tmp.name).replace(path)
     return normalized
 
 
-def match_model_price(
-    model: str | None, pricing: dict[str, dict[str, float]]
-) -> dict[str, float]:
-    """Match a model name by exact key or longest prefix; fallback to 'default'."""
-    if model:
-        lowered = model.lower()
-        if lowered in pricing:
-            return pricing[lowered]
-        # Longest prefix match first (excluding 'default')
-        candidates = [k for k in pricing if k != "default" and lowered.startswith(k.lower())]
-        if candidates:
-            best = max(candidates, key=len)
-            return pricing[best]
-        # Substring match fallback
-        sub_candidates = [k for k in pricing if k != "default" and k.lower() in lowered]
-        if sub_candidates:
-            best = max(sub_candidates, key=len)
-            return pricing[best]
-    return pricing.get("default", DEFAULT_PRICING["default"])
+def explicit_rate(model, pricing):
+    name = (model or "").lower()
+    matches = [k for k in pricing if k != "default" and k.lower() in name]
+    key = max(matches, key=lambda k: (name.startswith(k.lower()), len(k)), default=None)
+    return pricing.get(key)
 
 
-def calculate_cost(
-    model: str | None,
-    input_tokens: int,
-    cache_read_tokens: int,
-    output_tokens: int,
-    pricing: dict[str, dict[str, float]],
-) -> tuple[float, float]:
-    """Return (actual_cost_usd, cache_savings_usd)."""
-    p = match_model_price(model, pricing)
-    total_input = input_tokens + cache_read_tokens
-    actual_cost = (
-        input_tokens * p["input"]
-        + cache_read_tokens * p["cache_read"]
-        + output_tokens * p["output"]
-    ) / 1_000_000.0
-    uncached_cost = (
-        total_input * p["input"] + output_tokens * p["output"]
-    ) / 1_000_000.0
-    cache_savings = max(0.0, uncached_cost - actual_cost)
-    return actual_cost, cache_savings
+def match_model_price(model, pricing):
+    return explicit_rate(model, pricing) or pricing.get("default", DEFAULT_PRICING["default"])
+
+
+def is_model_explicitly_priced(model, pricing):
+    return explicit_rate(model, pricing) is not None
+
+
+def cost_and_net(p, uncached, read, write5, write1, output):
+    base = p["input"]
+    savings = (read * (base - p["cache_read"])
+               + write5 * (base - p.get("cache_write_5m", base * 1.25))
+               + write1 * (base - p.get("cache_write_1h", base * 2)))
+    list_cost = (uncached + read + write5 + write1) * base + output * p["output"]
+    return (list_cost - savings) / 1e6, savings / 1e6
+
+
+def calculate_cost(model, input_tokens, cache_read_tokens, output_tokens, pricing):
+    cost, net = cost_and_net(match_model_price(model, pricing), input_tokens, cache_read_tokens,
+                             0, 0, output_tokens)
+    return cost, max(0.0, net)
+
+
+def calculate_canonical_cost(model, uncached_in, cache_read, cache_write_5m, cache_write_1h, output, pricing):
+    rate = explicit_rate(model, pricing)
+    if rate is None:
+        return 0.0, 0.0, False
+    cost, net = cost_and_net(rate, uncached_in, cache_read, cache_write_5m, cache_write_1h, output)
+    return cost, max(0.0, net), True

@@ -1,0 +1,124 @@
+<!doctype html>
+<style>body { margin: 0 } iframe { display: block; width: 100%; height: 100vh; border: 0 }</style>
+<iframe></iframe>
+<script>
+const frame = document.querySelector('iframe'), payload = DASHBOARD;
+const instruments = `<script>
+  window.paints = {antigravity:[], codex:[], claude:[]};
+  const draw = CanvasRenderingContext2D.prototype.putImageData;
+  CanvasRenderingContext2D.prototype.putImageData = function(...args) {
+    const id = this.canvas.closest('[data-scene]')?.dataset.scene;
+    if (id) paints[id].push(performance.now());
+    return draw.apply(this, args);
+  };
+  const NativeObserver = IntersectionObserver;
+  window.IntersectionObserver = class extends NativeObserver {
+    constructor(callback) { super(callback); window.intersect = callback; window.nativeObserver = this; }
+  };
+  const nativeMedia = window.matchMedia.bind(window);
+  const reduced = Object.assign(new EventTarget(), {matches:false});
+  window.testMotion = reduced;
+  window.matchMedia = query => query === '(prefers-reduced-motion: reduce)' ? reduced : nativeMedia(query);
+<\/script>`;
+let polls = 0, saved, message, checks = {};
+window.onmessage = ({data:m,source}) => {
+  if (m?.jsonrpc !== '2.0') return;
+  const post = values => source.postMessage({jsonrpc:'2.0', ...values}, '*');
+  const reply = result => post({id:m.id,result});
+  if (m.method === 'ui/initialize') reply({protocolVersion:m.params.protocolVersion,
+    hostInfo:{name:'WebKit fixture',version:'1'},hostContext:{},hostCapabilities:{message:{text:{}}}});
+  if (m.method === 'ui/notifications/initialized') {
+    post({method:'ui/notifications/tool-result',params:{content:[],structuredContent:payload}});
+    inspect().catch(e => window.testResult = JSON.stringify({error:String(e)}));
+  }
+  if (m.method === 'ui/message') { message = m.params; reply({}); }
+  if (m.method !== 'tools/call') return;
+  const name = m.params.name;
+  if (name === 'poll_usage_delta') polls++;
+  if (name === 'save_pricing') saved = m.params.arguments.pricing;
+  const data = name === 'get_overview' ? payload.overview :
+    name === 'get_pricing' ? {pricing: saved || payload.pricing} :
+    name === 'get_conversation_detail' ? payload.selected_detail :
+    name === 'save_pricing' ? {pricing:saved} : {unchanged:false,cockpit:payload.cockpit};
+  reply({content:[],structuredContent:data});
+};
+const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
+async function inspect() {
+  const doc = frame.contentDocument, win = frame.contentWindow;
+  const q = sel => doc.querySelector(sel), all = sel => Array.from(doc.querySelectorAll(sel));
+  for (let i=0; !q('.provider') && i<50; i++) await wait(20);
+  const click = (action,value='') => q(`button[data-action="${action}"][data-value="${value}"]`).click();
+  const rects = sel => all(sel).map(n=>n.getBoundingClientRect());
+  const align = sel => Math.max(...rects(sel).map(r=>r.y)) - Math.min(...rects(sel).map(r=>r.y)) < 1;
+  const fits = () => doc.documentElement.scrollWidth === doc.documentElement.clientWidth;
+  checks.geometry = fits() && (innerWidth > 520 ? align('.hero strong') && align('.hero svg') :
+    rects('.provider').every((r,i,rs)=>!i || r.y>=rs[i-1].bottom));
+  checks.rates = all('.hero text').map(el=>el.textContent).join(',')==='22.00%,55.00%,92.29%';
+  checks.reset = /Resetting now|即将重置/.test(q('.codex .sub').textContent);
+  checks.stage = rects('.stage').every(r=>r.height===72) &&
+    all('.stage').map(n=>n.querySelectorAll('[data-pose]').length).join(',')==='4,2,2';
+  const canvas = q('canvas'), initialLang = doc.documentElement.lang;
+  click('lang');
+  checks.language = doc.documentElement.lang !== initialLang && canvas === q('canvas');
+  checks.preference = win.localStorage.getItem('hud.lang')===doc.documentElement.lang;
+  click('theme');
+  checks.dark = doc.documentElement.dataset.theme === 'dark';
+  click('tab','cache');
+  await wait(80);
+  checks.diagnostics = !!q('.hit-line') && fits();
+  click('send');
+  await wait(60);
+  checks.message = message?.content?.[0]?.text.includes(payload.selected_detail.title);
+  click('tab','pricing');
+  const input = q('input');
+  input.focus();
+  input.value = '3.75';
+  input.dispatchEvent(new win.Event('input',{bubbles:true}));
+  const scroll = q('#pricing .scroll');
+  scroll.scrollTop = 70;
+  const before = scroll.scrollTop;
+  // Activate the app inside the offscreen renderer and force a changed server poll.
+  Object.defineProperty(doc,'hidden',{configurable:true,value:false});
+  doc.dispatchEvent(new win.Event('visibilitychange'));
+  await wait(120);
+  checks.draft = polls>0 && input===q('input') && doc.activeElement===input &&
+    input.value==='3.75' && scroll.scrollTop===before && fits();
+  input.value = '-1';
+  click('save');
+  checks.invalid = saved===undefined && !q('#status').hidden;
+  input.value = '3.75';
+  click('save');
+  await wait(100);
+  checks.save = saved?.[input.dataset.model]?.[input.dataset.field]===3.75;
+  click('tab','usage');
+  checks.canvas = canvas===q('canvas');
+  const visible = flag => win.intersect(all('.stage').map(target=>({target, isIntersecting:flag})));
+  const resize = () => win.testMotion.dispatchEvent(new win.Event('change'));
+  const paints = win.paints;
+  for (const times of Object.values(paints)) times.length = 0;
+  win.nativeObserver.disconnect();
+  visible(true);
+  // Event scheduling can be throttled by an offscreen host. Exercise the real scheduler
+  // against its monotonic clock, including repeated notifications between frame deadlines.
+  for (let i=0;i<12;i++) { resize(); await wait(23); }
+  const paced = (times,fps) => times.length >= 2 && times.every((t,i)=>!i || t-times[i-1] >= 1000/fps-2);
+  checks.frames = paced(paints.antigravity,24) && paced(paints.codex,8) && paints.claude.length===0;
+  visible(false);
+  const count = () => paints.antigravity.length + paints.codex.length;
+  let n=count();
+  await wait(150);
+  checks.offscreenPause = count()===n;
+  win.testMotion.matches=true;
+  visible(true);
+  await wait(150);
+  checks.motionPause = count()===n;
+  Object.defineProperty(doc,'hidden',{configurable:true,value:true});
+  win.testMotion.matches=false;
+  resize();
+  await wait(150);
+  checks.hiddenPause = count()===n;
+  checks.offline = !win.performance.getEntriesByType('resource').some(r=>/^https?:/.test(r.name));
+  window.testResult = JSON.stringify(checks);
+}
+frame.srcdoc = APP_SOURCE.replace('<script>', () => instruments + '<script>');
+</script>
