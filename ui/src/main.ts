@@ -53,7 +53,8 @@ type Overview = {
 type Dashboard = { cockpit: Cockpit; overview: Overview; selected_detail: Detail | null; pricing: Pricing };
 const engines = Object.keys(providers) as Engine[];
 const priceFields: Price[] = ['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'output'];
-const app = new App({ name: 'Telemetry HUD', version: '3.1.0' }, {});
+const desktopToken = (window as Window & { __TELEMETRY_DESKTOP_TOKEN__?: string }).__TELEMETRY_DESKTOP_TOKEN__ ?? '';
+const app = desktopToken ? null : new App({ name: 'Telemetry HUD', version: '3.1.0' }, {});
 const root = document.querySelector<HTMLElement>('#app')!;
 const status = document.querySelector<HTMLElement>('#status')!;
 document.documentElement.lang = lang;
@@ -415,7 +416,7 @@ function agHistory(ov: Overview, d: Detail | null) {
     panel(t('agHistory'), `<div class="history"><aside>${sessions || t('empty')}</aside><div>
     <h3>${esc(d?.title || t('missing'))}</h3><small>${t('axes')}</small>${turnChart(d?.steps ?? [])}
     ${table(['turn', 'model', 'tokens', 'hit', 'reason', 'tools', 'skills'], rows)}
-    ${sendEnabled && d && !d.error ? button('send', '', t('send')) : ''}</div></div>`, `<nav>${controls}</nav>`) +
+    ${sendEnabled && d && !d.error ? button('send', '', t(app ? 'send' : 'copyDiagnosis')) : ''}</div></div>`, `<nav>${controls}</nav>`) +
     `<div class="columns">${panel(t('tools'), tools, [t('success') + ' ' + hit(ov.kpis.execution_success_rate),
       t('background') + ' ' + ov.kpis.background_task_count].join(' · '))}
     ${panel(t('skills'), skills, t('subagents') + ' ' + ov.skill_subagent_stats.subagent_calls)}</div>`;
@@ -436,7 +437,9 @@ function diagnostics(c: Cockpit) {
     ${kpi('coverage', pct(g.comparable_sample_coverage_pct), t('counted', g.comparable_samples, g.events))}</div>` +
     panel(t('comparison'), table(['provider', 'hit', 'net', 'priced', 'coverage'], compare)) +
     panel(t('drops'), table(['session', 'time', 'model', 'previous', 'current', 'reason', 'sample_kind'], drops),
-      providers[engine] + ' · ' + t('latest', 50)) +
+      providers[engine] + ' · ' + t('latest', 50) +
+      (desktopToken && (engine !== 'antigravity' || !dash.selected_detail || dash.selected_detail.error)
+        ? ' ' + button('send', '', t('copyDiagnosis')) : '')) +
     (engine === 'antigravity' ? agHistory(dash.overview, dash.selected_detail) : '');
 }
 const fieldKey = (model: string, k: Price) => JSON.stringify([model, k]);
@@ -480,10 +483,41 @@ function render() {
   patch('footer', `<span><i></i>${esc(live)} · ${t('local')}</span>
     <span>${t('files', coverage.active_files_scanned, coverage.parse_errors)}</span>`);
 }
+// The dashboard snapshot also carries the current rates. Keep the HTTP allowlist small.
+const desktopNames: Record<string, string> = {
+  get_pricing: 'open_dashboard', save_pricing: 'update_pricing', poll_usage_delta: 'poll_cockpit'
+};
+async function desktopTool(name: string, args: Record<string, unknown>): Promise<{ structuredContent: unknown; isError?: boolean }> {
+  const response = await fetch('/api/tool/' + (desktopNames[name] ?? name), {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Telemetry-Token': desktopToken },
+    body: JSON.stringify(args)
+  });
+  if (!response.ok) throw Error(name + ' (HTTP ' + response.status + ')');
+  const data = await response.json();
+  if (!data.ok) throw Error(name);
+  return { structuredContent: data.result };
+}
 async function call<T>(name: string, args: Record<string, unknown> = {}) {
-  const result = await app.callServerTool({ name, arguments: args });
+  const result = app ? await app.callServerTool({ name, arguments: args }) : await desktopTool(name, args);
   if (result.isError || !result.structuredContent) throw Error(name);
   return result.structuredContent as T;
+}
+async function copyDiagnosis(text: string): Promise<Key> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return 'copied';
+  } catch {
+    // Keep the summary selectable when browser clipboard permissions are disabled.
+    const field = document.createElement('textarea');
+    field.id = 'manual-diagnosis';
+    field.readOnly = true;
+    field.value = text;
+    field.setAttribute('aria-label', t('copyDiagnosis'));
+    status.after(field);
+    field.focus();
+    field.select();
+    return 'copyManually';
+  }
 }
 async function refreshHistory() {
   const request = ++historyRequest, target = selected, selection = detailRequest;
@@ -516,6 +550,7 @@ root.addEventListener('input', event => {
 root.addEventListener('click', async event => {
   const control = (event.target as Element).closest<HTMLElement>('[data-action]');
   if (!control) return;
+  document.getElementById('manual-diagnosis')?.remove();
   const { action, value = '' } = control.dataset;
   notice = '';
   try {
@@ -554,12 +589,21 @@ root.addEventListener('click', async event => {
       selected = value;
       dash.selected_detail = d;
     }
-    if (action === 'send' && sendEnabled && dash.selected_detail) {
-      const d = dash.selected_detail, drops = d.steps.filter(s => s.cache_drop_reason);
-      const text = t('diagnosis', d.title, hit(d.input_cache_read_rate), drops.length,
-        drops.length ? '#' + drops[0].planner_turn + ' · ' + t(drops[0].cache_drop_reason || 'other') : t('noDrop'));
-      await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
-      notice = 'sent';
+    if (action === 'send' && sendEnabled) {
+      const d = engine === 'antigravity' ? dash.selected_detail : null;
+      let text: string;
+      if (d && !d.error) {
+        const drops = d.steps.filter(s => s.cache_drop_reason);
+        text = t('diagnosis', d.title, hit(d.input_cache_read_rate), drops.length,
+          drops.length ? '#' + drops[0].planner_turn + ' · ' + t(drops[0].cache_drop_reason || 'other') : t('noDrop'));
+      } else {
+        const stats = dash.cockpit.cache_diagnostics.by_engine[engine];
+        text = t('engineDiagnosis', providers[engine], period(win), hit(stats.input_cache_read_rate), stats.events);
+      }
+      if (app) {
+        await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] });
+        notice = 'sent';
+      } else notice = await copyDiagnosis(text);
     }
     if (action === 'save' && !saving) {
       const invalid = root.querySelector<HTMLInputElement>('input:invalid');
@@ -605,8 +649,7 @@ async function poll() {
   } catch (error) { console.error(error); }
   finally { busy = false; render(); }
 }
-app.ontoolresult = result => {
-  const d = result.structuredContent as unknown as Dashboard;
+function loadDashboard(d: Dashboard) {
   if (!d?.cockpit) return;
   dash = d;
   win = d.cockpit.window;
@@ -614,15 +657,27 @@ app.ontoolresult = result => {
   days = d.overview.days;
   lastSuccess = Date.now();
   render();
-};
-app.onhostcontextchanged = ctx => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
+}
 reduced.addEventListener('change', schedule);
 document.addEventListener('visibilitychange', () => { schedule(); if (!document.hidden) void poll(); });
-app.connect().then(() => {
-  sendEnabled = Boolean(app.getHostCapabilities()?.message);
+async function start() {
+  if (app) {
+    app.ontoolresult = result => loadDashboard(result.structuredContent as unknown as Dashboard);
+    app.onhostcontextchanged = ctx => {
+      if (ctx.theme) applyDocumentTheme(ctx.theme);
+      if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    };
+    await app.connect();
+    sendEnabled = Boolean(app.getHostCapabilities()?.message);
+    render();
+  } else {
+    sendEnabled = true;
+    loadDashboard(await call<Dashboard>('open_dashboard'));
+  }
   setInterval(poll, 2000);
-  render();
-}).catch(error => { console.error(error); status.hidden = false; status.textContent = t('bootFailed'); });
+}
+start().catch(error => {
+  console.error(error);
+  status.hidden = false;
+  status.textContent = t(app ? 'bootFailed' : 'desktopFailed');
+});

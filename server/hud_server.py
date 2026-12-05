@@ -9,9 +9,6 @@ from threading import Lock
 import time
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import CallToolResult, TextContent
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -21,8 +18,7 @@ from server.parser import load_conversation_detail, project_overview  # noqa: E4
 from server.pricing import get_default_pricing, load_pricing, save_pricing as persist_pricing  # noqa: E402
 
 APP_URI = "ui://telemetry-hud/app.html"
-mcp = FastMCP("telemetry-hud")
-parser = argparse.ArgumentParser(description=__doc__)
+parser = argparse.ArgumentParser(description=__doc__, add_help=__name__ == "__main__")
 for source, default in dict(DEFAULT_DIRS, data=ROOT / ".data").items():
     parser.add_argument(f"--{source}_dir", type=Path,
                         default=os.environ.get(f"TELEMETRY_HUD_{source.upper()}_DIR") or default)
@@ -43,8 +39,6 @@ def _get_ledger():
     return _LEDGER
 
 
-@mcp.resource(APP_URI, name="Telemetry HUD", mime_type="text/html;profile=mcp-app",
-              meta={"ui": {"prefersBorder": False}})
 def app_html() -> str:
     path = Path(os.getenv("TELEMETRY_HUD_APP_HTML") or ROOT / "server/app.html")
     return path.read_text(encoding="utf-8") if path.exists() else "<html><body>Telemetry HUD UI bundle missing.</body></html>"
@@ -111,6 +105,8 @@ def poll_usage_delta(since_seq: int = 0, window: str = "24h", last_bucket_minute
 
 
 def _result(payload):
+    from mcp.types import CallToolResult, TextContent
+
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return CallToolResult(content=[TextContent(type="text", text=text)], structuredContent=payload)
 
@@ -142,12 +138,30 @@ tools = (
     (save_pricing, "Save Model Pricing", "Persist model rates in the local pricing table."),
     (poll_usage_delta, "Poll Usage Delta", "Return activity or a changed usage snapshot since the supplied version."),
 )
-for tool, title, description in tools:
-    meta = {"ui": {"visibility": ["app", "model"] if tool == get_overview else ["app"]}}
-    if tool == open_dashboard:
-        meta = {"ui": {"resourceUri": APP_URI}, "com.google.antigravity/ui": {"entrypoints": entrypoints}}
-    handler = {open_dashboard: _wire_dashboard, poll_usage_delta: _wire_poll}.get(tool, tool)
-    mcp.tool(title=title, description=description, meta=meta)(handler)
+
+
+@lru_cache(maxsize=1)
+def _mcp_app():
+    from mcp.server.fastmcp import FastMCP
+
+    app = FastMCP("telemetry-hud")
+    app.resource(APP_URI, name="Telemetry HUD", mime_type="text/html;profile=mcp-app",
+                 meta={"ui": {"prefersBorder": False}})(app_html)
+    for tool, title, description in tools:
+        meta = {"ui": {"visibility": ["app", "model"] if tool == get_overview else ["app"]}}
+        if tool == open_dashboard:
+            meta = {"ui": {"resourceUri": APP_URI}, "com.google.antigravity/ui": {"entrypoints": entrypoints}}
+        handler = {open_dashboard: _wire_dashboard, poll_usage_delta: _wire_poll}.get(tool, tool)
+        app.tool(title=title, description=description, meta=meta)(handler)
+    return app
+
+
+def __getattr__(name):
+    # MCP hosts may import hud_server.mcp. The desktop transport needs only the tools.
+    if name == "mcp":
+        return _mcp_app()
+    raise AttributeError(name)
+
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    _mcp_app().run(transport="stdio")

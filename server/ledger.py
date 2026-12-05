@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,10 @@ DEFAULT_DIRS = {"brain": HOME / ".gemini/antigravity/brain", "claude": HOME / ".
                 "codex": HOME / ".codex",
                 "claude_advisor": Path(os.environ["TELEMETRY_HUD_CLAUDE_STREAMS_DIR"]).expanduser()
                 if os.environ.get("TELEMETRY_HUD_CLAUDE_STREAMS_DIR") else (HOME / ".claude/stream-runs")}
+
+
+def _cursor_key(path):
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
 def norm(model):
@@ -199,6 +204,10 @@ class UsageLedger:
                 CREATE INDEX IF NOT EXISTS ix_samples_session ON samples(engine,session_key);
                 BEGIN IMMEDIATE;
             """)
+            # Older ledgers used the full source path as the cursor key. Keep their offsets.
+            legacy = db.execute("SELECT path FROM file_cursors WHERE instr(path, '/') OR instr(path, char(92))")
+            for (path,) in legacy.fetchall():
+                db.execute("UPDATE OR REPLACE file_cursors SET path=? WHERE path=?", (_cursor_key(path), path))
             if not db.execute("SELECT 1 FROM meta_state WHERE key='data_version'").fetchone():
                 # Re-index legacy short session labels from available sources. Keep historical events.
                 db.execute("UPDATE file_cursors SET inode=-1")
@@ -308,7 +317,7 @@ class UsageLedger:
                     stat = path.stat()
                 except FileNotFoundError:
                     continue
-                key, size, mtime = str(path), stat.st_size, stat.st_mtime
+                key, size, mtime = _cursor_key(path), stat.st_size, stat.st_mtime
                 sig = (stat.st_ino, size, mtime)
                 cur = cursors.get(key)
                 archive = path.suffix == ".zst"
@@ -340,7 +349,7 @@ class UsageLedger:
                 done, quota, rows = 0, None, []
                 try:
                     if archive:
-                        chunk = subprocess.run([self.zstd, "-dc", key], check=True, capture_output=True, timeout=30).stdout
+                        chunk = subprocess.run([self.zstd, "-dc", path], check=True, capture_output=True, timeout=30).stdout
                     else:
                         with path.open("rb") as source:
                             source.seek(offset)
